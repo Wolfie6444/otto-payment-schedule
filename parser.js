@@ -82,6 +82,7 @@
   }
 
   const COMPLETED_STATUS_RE = /\b(bezahlt|erledigt|abgeschlossen|beendet|beglichen|ausgeglichen|erstattet|rückerstattet|storniert|zurückgesendet|retourniert|gutschrift|zahlung\s+erhalten)\b/i;
+  const NEGATED_COMPLETED_STATUS_RE = /\b(?:als\s+bezahlt\s+markiert|(?:noch\s+)?nicht\s+(?:vollständig\s+)?(?:bezahlt|erledigt|abgeschlossen|beendet|beglichen|ausgeglichen|erstattet|rückerstattet|storniert|zurückgesendet|retourniert)|zahlung\s+(?:noch\s+)?nicht\s+erhalten)\b/gi;
 
   function normalizeInvoiceFields(raw) {
     const status1 = (raw.status1 || '').replace(/\s+/g, ' ').trim();
@@ -102,9 +103,9 @@
       totalRemainingCents = (totalRates - currentRate + 1) * currentAmountCents;
     }
 
-    const statusText = `${status1} ${status2}`;
-    const isCompletedStatus = !/als\s+bezahlt\s+markiert/i.test(statusText) && COMPLETED_STATUS_RE.test(statusText);
-    const isCompleted = isCompletedStatus || (currentAmountCents != null && currentAmountCents <= 0) || totalRemainingCents <= 0;
+    const statusText = `${status1} ${status2}`.replace(NEGATED_COMPLETED_STATUS_RE, ' ');
+    const isCompletedStatus = COMPLETED_STATUS_RE.test(statusText);
+    const isCompleted = isCompletedStatus || totalRemainingCents <= 0;
 
     const seller = (raw.seller || '').replace(/^Verkäufer:\s*/i, '').trim();
     const products = Array.from(new Set((raw.products || []).map(p => p.trim()).filter(Boolean)));
@@ -159,7 +160,7 @@
     const cards = Array.from(doc.querySelectorAll('oc-card-v3[data-qa="pui-invoice-item-link"]'));
     return cards
       .map(card => normalizeInvoiceFields(extractCardRaw(card)))
-      .filter(inv => inv.id && inv.currentAmountCents != null && !inv.isCompleted);
+      .filter(inv => Boolean(inv.id) && inv.totalRemainingCents > 0 && !inv.isCompleted);
   }
 
   function extractNextExpandUrl(doc) {
@@ -218,7 +219,8 @@
       let remaining = invoice.totalRemainingCents - rateAmt;
       let k = 1;
       while (remaining > 0 && k < 120) {
-        const chunk = Math.min(rateAmt, remaining);
+        // Fold any tail beyond the 120-month safety cap into the 120th entry to preserve total sum.
+        const chunk = k === 119 ? remaining : Math.min(rateAmt, remaining);
         const dateParts = invoice.dueDate ? addMonthsClamped(invoice.dueDate, k) : null;
         payments.push(makePaymentEntry(invoice, dateParts, chunk, {
           isOverdue: false,
@@ -230,9 +232,9 @@
       return payments;
     }
 
-    // Single invoice or final installment
-    const amount = invoice.totalRemainingCents ?? rateAmt;
-    if (amount <= 0) return [];
+    // Single invoice, final installment, or installment missing current rate amount
+    const amount = invoice.totalRemainingCents > 0 ? invoice.totalRemainingCents : rateAmt;
+    if (!(amount > 0)) return [];
     return [
       makePaymentEntry(invoice, invoice.dueDate, amount, {
         isOverdue: invoice.isOverdue,
@@ -323,6 +325,7 @@
       summary: {
         invoiceCount: filtered.length,
         installmentPlansCount,
+        paymentsCount: allPayments.length,
         totalRemainingCents,
         overdueCents,
         overdueCount,
@@ -357,7 +360,10 @@
 
   function csvCell(value, isNumeric = false) {
     let str = String(value ?? '');
-    if (!isNumeric && /^[=+\-@\t\r]/.test(str)) {
+    if (isNumeric) {
+      return /^-?\d+(?:,\d+)?$/.test(str) ? str : `"${str.replace(/"/g, '""')}"`;
+    }
+    if (/^[=+\-@\t\r]/.test(str)) {
       str = `'${str}`;
     }
     return `"${str.replace(/"/g, '""')}"`;
@@ -374,7 +380,7 @@
       'Überfällig',
       'Als bezahlt markiert',
       'Link'
-    ].map(h => csvCell(h)).join(',');
+    ].map(h => csvCell(h)).join(';');
 
     const rows = [header];
     for (const bucket of view.months || []) {
@@ -385,14 +391,14 @@
           csvCell(p.title),
           csvCell(p.seller),
           csvCell(p.rateLabel),
-          csvCell(((p.amountCents || 0) / 100).toFixed(2), true),
+          csvCell(((p.amountCents || 0) / 100).toFixed(2).replace('.', ','), true),
           csvCell(p.isOverdue ? 'Ja' : 'Nein'),
           csvCell(p.markedAsPaid ? 'Ja' : 'Nein'),
           csvCell(safeOttoUrl(p.detailPath))
-        ].join(','));
+        ].join(';'));
       }
     }
-    // UTF-8 BOM ensures Excel opens German umlauts cleanly.
+    // UTF-8 BOM + semicolon/comma-decimal ensures German Excel opens umlauts and amounts cleanly.
     return `\uFEFF${rows.join('\r\n')}\r\n`;
   }
 
@@ -417,10 +423,14 @@
     return new URLSearchParams(search).get('activeTab') !== 'all';
   }
 
-  async function collectPaginatedOpenInvoices({ initialDoc, isOpenActive, fetchDoc, maxPages = 25 }) {
+  async function collectPaginatedOpenInvoices({ initialDoc, isOpenActive, fetchDoc, maxPages = 25, validateDoc }) {
     const firstDoc = isOpenActive
       ? initialDoc
       : await fetchDoc('/paymentinfo/invoice-list?activeTab=open&action=CHANGE');
+
+    if (!isOpenActive && typeof validateDoc === 'function' && !validateDoc(firstDoc)) {
+      throw new Error('Unerwartete Antwort von OTTO – Rechnungsliste nicht gefunden.');
+    }
 
     const byId = new Map();
     const appendFromDoc = doc => {
@@ -441,13 +451,17 @@
       appendFromDoc(nextDoc);
       pagesFetched += 1;
       const candidateNext = extractNextExpandUrl(nextDoc);
-      if (!candidateNext || byId.size === prevSize) break;
+      if (!candidateNext || byId.size === prevSize) {
+        nextUrl = null;
+        break;
+      }
       nextUrl = candidateNext;
     }
 
     return {
       invoices: Array.from(byId.values()),
-      pagesFetched
+      pagesFetched,
+      truncated: Boolean(nextUrl && pagesFetched >= maxPages && !seenUrls.has(nextUrl))
     };
   }
 

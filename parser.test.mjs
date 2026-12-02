@@ -112,6 +112,7 @@ test('buildSummaryAndCalendar aggregates months and filters markedAsPaid', () =>
   });
   assert.equal(allView.summary.invoiceCount, 3);
   assert.equal(allView.summary.installmentPlansCount, 2);
+  assert.equal(allView.summary.paymentsCount, 6 + 8 + 1);
   assert.equal(allView.summary.totalRemainingCents, 6730 + 1132 + 4990);
   assert.equal(allView.summary.overdueCents, 1122);
   assert.equal(allView.summary.thisMonthCents, 1122 + 141);
@@ -177,25 +178,38 @@ test('parseInvoiceListDocument and extractNextExpandUrl extract Otto DOM selecto
   );
 });
 
-test('buildPaymentsCsv and buildPaymentsHtml escape safely and include totals', () => {
-  const inv = Parser.normalizeInvoiceFields({
-    id: 'csv-1',
-    detailPath: '/paymentinfo/invoice-details/csv-1',
+test('buildPaymentsCsv exports German Excel semicolon/comma format and prevents formula injection', () => {
+  const mkInv = (id, title) => Parser.normalizeInvoiceFields({
+    id,
+    detailPath: `/paymentinfo/invoice-details/${id}`,
     amountText: '12,34 €',
     status1: 'Offen',
     status2: 'Fällig am 10.12.2026',
     markedAsPaid: false,
     progressText: '',
-    products: ['=SUM(A1:A2) "Test" <tag>'],
+    products: [title],
     seller: 'Verkäufer: OTTO'
   });
-  const view = Parser.buildSummaryAndCalendar([inv], { currentMonthKey: '2026-12' });
+  const view = Parser.buildSummaryAndCalendar(
+    [
+      mkInv('csv-1', '=SUM(A1:A2); "Test" <tag>'),
+      mkInv('csv-2', '+1'),
+      mkInv('csv-3', '-2'),
+      mkInv('csv-4', '@cmd')
+    ],
+    { currentMonthKey: '2026-12' }
+  );
 
   const csv = Parser.buildPaymentsCsv(view);
-  assert.ok(csv.startsWith('\uFEFF"Monat"'));
-  assert.ok(csv.includes('"\'=SUM(A1:A2) ""Test"" <tag>"'));
-  assert.ok(csv.includes('"12.34"'));
-  assert.ok(csv.includes('"https://www.otto.de/paymentinfo/invoice-details/csv-1"'));
+  const lines = csv.trimEnd().split('\r\n');
+  assert.ok(lines[0].startsWith('\uFEFF"Monat";"Fällig am";'));
+  assert.ok(lines[1].includes('"\'=SUM(A1:A2); ""Test"" <tag>"'));
+  assert.ok(lines[1].includes(';12,34;'));
+  assert.ok(!lines[1].includes(';"12,34";'));
+  assert.ok(lines[1].includes('"https://www.otto.de/paymentinfo/invoice-details/csv-1"'));
+  assert.ok(lines[2].includes('"\'+1"'));
+  assert.ok(lines[3].includes('"\'-2"'));
+  assert.ok(lines[4].includes('"\'@cmd"'));
 
   const html = Parser.buildPaymentsHtml(view, '2026-12-01T12:00:00Z');
   assert.ok(html.includes('<!DOCTYPE html>'));
@@ -336,6 +350,136 @@ test('isOpenTabActiveInDoc and collectPaginatedOpenInvoices handle calendar mode
   assert.deepEqual(fetchedUrls, ['/paymentinfo/invoice-list?activeTab=open&action=CHANGE', '/expand?p=1']);
   assert.deepEqual(res.invoices.map(i => i.id), ['id-1', 'id-2', 'id-3']);
   assert.equal(res.pagesFetched, 2);
+  assert.equal(res.truncated, false);
+});
+
+test('fallback installment >120 payments folds tail into 120th entry and preserves totalRemainingCents', () => {
+  const inv = Parser.normalizeInvoiceFields({
+    id: 'long-plan-1',
+    amountText: '1,00 €',
+    status1: 'Zahle schnellstmöglich',
+    status2: 'Überfällig seit 01.12.2026',
+    progressText: 'Insgesamt offen: 150,00 €',
+    products: ['Long Plan']
+  });
+  const payments = Parser.expandInvoicePayments(inv);
+  assert.equal(payments.length, 120);
+  assert.equal(payments[119].amountCents, 15000 - 119 * 100);
+  assert.equal(payments.reduce((sum, p) => sum + p.amountCents, 0), 15000);
+});
+
+test('missing or zero currentAmountCents with positive progressText stays open and emits payment', () => {
+  const mkDocCard = ({ id, amountText, progressText }) => ({
+    textContent: '',
+    getAttribute: name => (name === 'data-pui-invoice-id' ? id : null),
+    closest: () => null,
+    querySelector: sel => {
+      if (sel === '[data-qa="pui-invoice-total-amount"]') return amountText != null ? { textContent: amountText } : null;
+      if (sel === '[data-qa="pui-invoice-status1"]') return { textContent: 'Offene Rate 2 von 5' };
+      if (sel === '[data-qa="pui-invoice-status2"]') return { textContent: 'Fällig am 15.12.2026' };
+      if (sel === '[data-pui-component="pui-invoice-list-installments-progress-bar-description"]') {
+        return { textContent: progressText };
+      }
+      return null;
+    },
+    querySelectorAll: () => []
+  });
+
+  const parsed = Parser.parseInvoiceListDocument({
+    querySelectorAll: () => [
+      mkDocCard({ id: 'missing-amt', amountText: null, progressText: 'Insgesamt offen: 42,50 €' }),
+      mkDocCard({ id: 'zero-amt', amountText: '0,00 €', progressText: '10,00 € von 35,00 € bezahlt' })
+    ]
+  });
+
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].currentAmountCents, null);
+  assert.equal(parsed[0].totalRemainingCents, 4250);
+  assert.equal(parsed[1].currentAmountCents, 0);
+  assert.equal(parsed[1].totalRemainingCents, 2500);
+
+  const p0 = Parser.expandInvoicePayments(parsed[0]);
+  const p1 = Parser.expandInvoicePayments(parsed[1]);
+  assert.deepEqual(p0.map(p => p.amountCents), [4250]);
+  assert.deepEqual(p1.map(p => p.amountCents), [2500]);
+});
+
+test('COMPLETED_STATUS_RE ignores German negations while filtering positive completed statuses', () => {
+  const nochNicht = Parser.normalizeInvoiceFields({
+    id: 'neg-1',
+    amountText: '20,00 €',
+    status1: 'Noch nicht bezahlt',
+    status2: 'Fällig am 10.12.2026'
+  });
+  const unbezahlt = Parser.normalizeInvoiceFields({
+    id: 'neg-2',
+    amountText: '20,00 €',
+    status1: 'Unbezahlt',
+    status2: 'Fällig am 10.12.2026'
+  });
+  const bezahlt = Parser.normalizeInvoiceFields({
+    id: 'pos-1',
+    amountText: '20,00 €',
+    status1: 'Bezahlt',
+    status2: ''
+  });
+  const storniert = Parser.normalizeInvoiceFields({
+    id: 'pos-2',
+    amountText: '20,00 €',
+    status1: 'Storniert',
+    status2: ''
+  });
+
+  assert.equal(nochNicht.isCompleted, false);
+  assert.equal(unbezahlt.isCompleted, false);
+  assert.equal(bezahlt.isCompleted, true);
+  assert.equal(storniert.isCompleted, true);
+});
+
+test('collectPaginatedOpenInvoices validates fetched open doc and reports truncated when stopped at maxPages', async () => {
+  const mkDoc = (id, nextUrl = null) => ({
+    querySelector: sel => (
+      sel === 'a[data-qa="pui-invoice-list-expand"]' && nextUrl
+        ? { getAttribute: a => (a === 'data-pui-click-loader-url' ? nextUrl : null) }
+        : null
+    ),
+    querySelectorAll: sel => (
+      sel === 'oc-card-v3[data-qa="pui-invoice-item-link"]'
+        ? [{
+            textContent: '',
+            getAttribute: name => (name === 'data-pui-invoice-id' ? id : null),
+            closest: () => null,
+            querySelector: s => {
+              if (s === '[data-qa="pui-invoice-total-amount"]') return { textContent: '10,00 €' };
+              if (s === '[data-qa="pui-invoice-status1"]') return { textContent: 'Offen' };
+              if (s === '[data-qa="pui-invoice-status2"]') return { textContent: 'Fällig am 10.12.2026' };
+              return null;
+            },
+            querySelectorAll: () => []
+          }]
+        : []
+    )
+  });
+
+  await assert.rejects(
+    () => Parser.collectPaginatedOpenInvoices({
+      initialDoc: mkDoc('init'),
+      isOpenActive: false,
+      fetchDoc: async () => mkDoc('stub'),
+      validateDoc: () => false
+    }),
+    /Rechnungsliste nicht gefunden/
+  );
+
+  const capped = await Parser.collectPaginatedOpenInvoices({
+    initialDoc: mkDoc('p1', '/expand?p=2'),
+    isOpenActive: true,
+    maxPages: 2,
+    fetchDoc: async () => mkDoc('p2', '/expand?p=3')
+  });
+  assert.equal(capped.pagesFetched, 2);
+  assert.equal(capped.truncated, true);
+  assert.deepEqual(capped.invoices.map(i => i.id), ['p1', 'p2']);
 });
 
 test('formatMonthTitle and formatLocalDateIso handle edge values safely', () => {

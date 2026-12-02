@@ -21,6 +21,8 @@
     error: '',
     banner: '',
     snapshot: null,
+    refreshSeq: 0,
+    activeRefreshController: null,
     lastNativeActiveQa: 'pui-invoice-list-tab-open',
     monthOpenState: new Map(),
     prefs: {
@@ -43,20 +45,55 @@
     );
   }
 
-  async function fetchHtmlDocument(urlPath) {
-    const absUrl = new URL(urlPath, location.origin).href;
-    const response = await fetch(absUrl, { credentials: 'include' });
-    if (response.url.includes('/customer-identity/login')) {
-      throw new Error('AUTH_REQUIRED');
+  async function fetchHtmlDocument(urlPath, { signal, timeoutMs = 15000 } = {}) {
+    const parsedUrl = new URL(urlPath, location.origin);
+    if (parsedUrl.origin !== location.origin) {
+      throw new Error(`Unerlaubte Zieladresse (${parsedUrl.origin}).`);
     }
-    if (!response.ok) {
-      throw new Error(`HTTP_${response.status}`);
+
+    const controller = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort();
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
     }
-    const html = await response.text();
-    return new DOMParser().parseFromString(html, 'text/html');
+
+    const timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const response = await fetch(parsedUrl.href, {
+        credentials: 'include',
+        signal: controller.signal
+      });
+      if (response.url.includes('/customer-identity/login')) {
+        throw new Error('AUTH_REQUIRED');
+      }
+      if (!response.ok) {
+        throw new Error(`HTTP_${response.status}`);
+      }
+      const html = await response.text();
+      return new DOMParser().parseFromString(html, 'text/html');
+    } catch (err) {
+      if (timedOut) {
+        throw new Error('Zeitüberschreitung beim Laden der Rechnungen.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timerId);
+      if (signal) {
+        signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
   }
 
-  async function collectAllOpenInvoices() {
+  async function collectAllOpenInvoices({ signal } = {}) {
     if (!Parser) throw new Error('PARSER_MISSING');
     if (!isInvoiceListPage(document)) {
       throw new Error('INVOICE_LIST_NOT_FOUND');
@@ -67,17 +104,19 @@
       isCalendarActive: state.isCalendarActive,
       lastNativeActiveQa: state.lastNativeActiveQa
     });
-    const { invoices, pagesFetched } = await Parser.collectPaginatedOpenInvoices({
+    const { invoices, pagesFetched, truncated } = await Parser.collectPaginatedOpenInvoices({
       initialDoc: document,
       isOpenActive,
-      fetchDoc: fetchHtmlDocument,
+      fetchDoc: url => fetchHtmlDocument(url, { signal }),
+      validateDoc: isInvoiceListPage,
       maxPages: MAX_PAGES
     });
 
     return {
       invoices,
       fetchedAt: new Date().toISOString(),
-      pagesFetched
+      pagesFetched,
+      truncated: Boolean(truncated)
     };
   }
 
@@ -210,6 +249,15 @@
     } else if (state.banner) {
       root.append(el('div', 'otto-cal-banner', state.banner));
     }
+    if (state.snapshot?.truncated) {
+      root.append(
+        el(
+          'div',
+          'otto-cal-banner otto-cal-banner--warning',
+          `Hinweis: Seitenlimit (${MAX_PAGES}) erreicht – weitere Rechnungen konnten nicht geladen werden, Gesamtsummen sind möglicherweise unvollständig.`
+        )
+      );
+    }
 
     if (!state.snapshot) {
       root.append(el('p', 'otto-cal-empty', state.isLoading ? 'Offene Rechnungen werden geladen…' : 'Keine Rechnungen geladen.'));
@@ -223,17 +271,25 @@
 
     // KPI grid
     const kpis = el('div', 'otto-cal-kpis');
-    const makeKpi = (label, val, danger) => {
+    const makeKpi = (label, val, danger, subText) => {
       const card = el('div', danger ? 'otto-cal-kpi otto-cal-kpi--danger' : 'otto-cal-kpi');
       if (danger && s.overdueCents > 0) card.classList.add('has-overdue');
       card.append(el('span', 'otto-cal-kpi-label', label), el('strong', 'otto-cal-kpi-value', val));
+      if (subText) {
+        card.append(el('span', 'otto-cal-kpi-sub', subText));
+      }
       return card;
     };
     kpis.append(
       makeKpi('Gesamt offen', Parser.formatEuroCents(s.totalRemainingCents), false),
       makeKpi('Überfällig', Parser.formatEuroCents(s.overdueCents), true),
       makeKpi('Diesen Monat', Parser.formatEuroCents(s.thisMonthCents), false),
-      makeKpi('Rechnungen / Raten', `${s.invoiceCount} / ${s.installmentPlansCount}`, false)
+      makeKpi(
+        'Rechnungen / Raten',
+        `${s.invoiceCount} (${s.installmentPlansCount} Raten)`,
+        false,
+        `${s.paymentsCount} Zahlungen offen`
+      )
     );
     root.append(kpis);
 
@@ -373,21 +429,35 @@
   }
 
   async function refreshInvoices(showSuccessBanner = false) {
+    if (state.activeRefreshController) {
+      state.activeRefreshController.abort();
+    }
+    const seq = ++state.refreshSeq;
+    const controller = new AbortController();
+    state.activeRefreshController = controller;
+
     state.isLoading = true;
     state.error = '';
     if (!showSuccessBanner) state.banner = '';
     renderPanel();
     try {
-      const snapshot = await collectAllOpenInvoices();
+      const snapshot = await collectAllOpenInvoices({ signal: controller.signal });
+      if (seq !== state.refreshSeq || controller.signal.aborted) return;
       state.snapshot = snapshot;
       state.banner = showSuccessBanner ? `Synchronisiert: ${snapshot.invoices.length} Rechnungen.` : '';
     } catch (err) {
+      if (seq !== state.refreshSeq || controller.signal.aborted || err?.name === 'AbortError') {
+        return;
+      }
       state.error = err?.message === 'AUTH_REQUIRED'
         ? 'Sitzung abgelaufen – bitte erneut bei OTTO anmelden.'
         : `Rechnungen konnten nicht geladen werden (${err?.message || String(err)}).`;
     } finally {
-      state.isLoading = false;
-      renderPanel();
+      if (seq === state.refreshSeq) {
+        state.activeRefreshController = null;
+        state.isLoading = false;
+        renderPanel();
+      }
     }
   }
 
@@ -529,8 +599,8 @@
 
     ensureInjected();
 
-    // OTTO's pui-click-loader swaps DOM inside #pui-invoice-list / loader wrapper on tab switches.
-    const host = document.querySelector('[data-qa="pui-client-side-loader"]') || document.querySelector('#pui-invoice-list') || document.body;
+    // Observe document.body so full SPA container swaps do not detach the observer.
+    const host = document.body || document.documentElement;
     const observer = new MutationObserver(() => {
       if (document.querySelector('[data-otto-cal-tab-item]') && document.getElementById('otto-cal-root')) return;
       ensureInjected();
