@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run unit tests
+        run: node --test parser.test.mjs
+
+      - name: Syntax check runtime scripts
+        run: node --check parser.js && node --check content.js
+
+      - name: Validate manifest, icons, license, and SPDX headers
+        run: |
+          node -e "const fs = require('fs'); const assert = require('assert'); const m = JSON.parse(fs.readFileSync('manifest.json', 'utf8')); assert.strictEqual(m.manifest_version, 3); assert.deepStrictEqual(m.permissions, ['storage']); for (const cs of m.content_scripts || []) { for (const f of [...(cs.js || []), ...(cs.css || [])]) assert.ok(fs.existsSync(f), 'Missing content_script file: ' + f); } for (const p of Object.values(m.icons || {})) { assert.ok(fs.existsSync(p), 'Missing icon file: ' + p); const sig = fs.readFileSync(p).subarray(0, 8).toString('hex'); assert.strictEqual(sig, '89504e470d0a1a0a', 'Invalid PNG signature: ' + p); } const lic = fs.readFileSync('LICENSE', 'utf8'); assert.ok(lic.includes('GNU AFFERO GENERAL PUBLIC LICENSE') && lic.includes('Version 3'), 'Invalid LICENSE'); for (const src of ['parser.js', 'content.js', 'parser.test.mjs', 'injected.css', 'scripts/pack-cws.ps1']) { const firstLine = fs.readFileSync(src, 'utf8').split(/\r?\n/)[0]; assert.ok(firstLine.includes('SPDX-License-Identifier: AGPL-3.0-only'), 'Missing SPDX header in ' + src); } console.log('All manifest, icon, license, and SPDX checks passed.');"
