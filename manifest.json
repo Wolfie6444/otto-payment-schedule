@@ -1,8 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "OTTO Календарь счетов",
-  "version": "2.0.0",
-  "description": "Добавляет вкладку KALENDER на страницу счетов OTTO с помесячным календарём платежей, рассрочками и экспортом в HTML/CSV.",
+  "name": "Zahlungskalender für OTTO (inoffiziell)",
+  "version": "2.1.0",
+  "description": "Inoffizielle Erweiterung für OTTO-Rechnungen: Monatskalender für Raten, Auswahl-Rechner zum Ablösen sowie Export als CSV, HTML und ICS.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "storage"
   ],

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -688,4 +689,73 @@ test('summarizeSelectedInvoices calculates buyout totals, monthly rate relief, c
       eliminatedPaymentsCount: 3
     }
   );
+  assert.deepEqual(
+    Parser.summarizeSelectedInvoices(unpaidOnlyView.invoices, new Set(['sel-a', 'sel-b']), {
+      currentMonthKey: '2026-12',
+      paymentsByInvoiceId: unpaidOnlyView.paymentsByInvoiceId
+    }),
+    {
+      selectedCount: 1,
+      totalRemainingCents: 3500,
+      monthlyRateCents: 1000,
+      thisMonthCents: 1000,
+      eliminatedPaymentsCount: 3
+    }
+  );
+  assert.deepEqual(Parser.summarizeSelectedInvoices(all, null, { currentMonthKey: '2026-12' }), emptyZero);
+  assert.deepEqual(Parser.summarizeSelectedInvoices(all, undefined, { currentMonthKey: '2026-12' }), emptyZero);
+});
+
+test('buildPaymentsIcs prevents CRLF property injection in title and seller fields', () => {
+  const malicious = Parser.normalizeInvoiceFields({
+    id: 'crlf-1',
+    amountText: '19,99 €',
+    status1: 'Offen',
+    status2: 'Fällig am 18.12.2026',
+    products: ['Item\r\nBEGIN:VALARM\nACTION:DISPLAY'],
+    seller: 'Verkäufer: Evil\r\nBEGIN:VALARM\nACTION:DISPLAY'
+  });
+  const view = Parser.buildSummaryAndCalendar([malicious], { currentMonthKey: '2026-12' });
+  const ics = Parser.buildPaymentsIcs(view, new Date('2026-12-02T08:00:00Z'));
+
+  const physicalLines = ics.split('\r\n');
+  for (const line of physicalLines) {
+    assert.ok(!line.startsWith('BEGIN:VALARM'), `Unexpected VALARM line: ${line}`);
+    assert.ok(!line.startsWith('ACTION:DISPLAY'), `Unexpected ACTION line: ${line}`);
+  }
+  const unfolded = ics.replace(/\r\n /g, '');
+  assert.ok(!unfolded.includes('\r\nBEGIN:VALARM'));
+  assert.ok(!unfolded.includes('\nACTION:DISPLAY'));
+  assert.ok(unfolded.includes('Item BEGIN:VALARM ACTION:DISPLAY'));
+  assert.ok(unfolded.includes('[Evil BEGIN:VALARM ACTION:DISPLAY]'));
+});
+
+test('buildPaymentsHtml escapes XSS payloads, blocks unsafe detailPath URLs and formats updated KPI card', () => {
+  const xssInstallment = Parser.normalizeInvoiceFields({
+    id: 'xss-1',
+    detailPath: 'javascript:alert(1)',
+    amountText: '10,00 €',
+    status1: '<script>alert(1)</script>"\'',
+    status2: 'Fällig am 10.12.2026',
+    progressText: '10,00 € von 30,00 € bezahlt',
+    products: ['<script>alert(1)</script>"\''],
+    seller: 'Verkäufer: <script>alert(1)</script>"\''
+  });
+  const evilUrlSingle = Parser.normalizeInvoiceFields({
+    id: 'xss-2',
+    detailPath: 'https://evil.example/x',
+    amountText: '20,00 €',
+    status1: 'Offen',
+    status2: 'Fällig am 15.12.2026',
+    products: ['Safe Item']
+  });
+  const view = Parser.buildSummaryAndCalendar([xssInstallment, evilUrlSingle], { currentMonthKey: '2026-12' });
+  const html = Parser.buildPaymentsHtml(view, '2026-12-02T08:00:00Z');
+
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;&quot;&#39;'));
+  assert.ok(!html.includes('javascript:alert(1)'));
+  assert.ok(!html.includes('https://evil.example/x'));
+  assert.ok(html.includes('2 (1 Raten)'));
+  assert.ok(html.includes('3 Zahlungen offen'));
 });

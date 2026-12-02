@@ -1,0 +1,9 @@
+dist/
+*.zip
+*.csv
+*.ics
+*.html
+*.png
+!icons/*.png
+.DS_Store
+Thumbs.db

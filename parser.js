@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 (() => {
   'use strict';
 
@@ -304,40 +305,45 @@
     }
 
     const filtered = includeMarkedAsPaid ? openInvoices : openInvoices.filter(inv => !inv.markedAsPaid);
-    const allPayments = filtered.flatMap(expandInvoicePayments);
+    const byMonth = new Map();
+    const paymentsByInvoiceId = new Map();
 
     let totalRemainingCents = 0;
     let overdueCents = 0;
     let overdueCount = 0;
     let thisMonthCents = 0;
     let installmentPlansCount = 0;
+    let paymentsCount = 0;
 
     for (const inv of filtered) {
       totalRemainingCents += inv.totalRemainingCents ?? inv.currentAmountCents ?? 0;
       if (inv.isInstallment) installmentPlansCount += 1;
-    }
+      const payments = expandInvoicePayments(inv);
+      paymentsByInvoiceId.set(inv.id, payments);
+      paymentsCount += payments.length;
 
-    const byMonth = new Map();
-    for (const payment of allPayments) {
-      if (payment.isOverdue) {
-        overdueCents += payment.amountCents;
-        overdueCount += 1;
+      for (const payment of payments) {
+        if (payment.isOverdue) {
+          overdueCents += payment.amountCents;
+          overdueCount += 1;
+        }
+        if (payment.monthKey === currentMonthKey) {
+          thisMonthCents += payment.amountCents;
+        }
+        let bucket = byMonth.get(payment.monthKey);
+        if (!bucket) {
+          bucket = {
+            monthKey: payment.monthKey,
+            totalCents: 0,
+            overdueCents: 0,
+            payments: []
+          };
+          byMonth.set(payment.monthKey, bucket);
+        }
+        bucket.totalCents += payment.amountCents;
+        if (payment.isOverdue) bucket.overdueCents += payment.amountCents;
+        bucket.payments.push(payment);
       }
-      if (payment.monthKey === currentMonthKey) {
-        thisMonthCents += payment.amountCents;
-      }
-      if (!byMonth.has(payment.monthKey)) {
-        byMonth.set(payment.monthKey, {
-          monthKey: payment.monthKey,
-          totalCents: 0,
-          overdueCents: 0,
-          payments: []
-        });
-      }
-      const bucket = byMonth.get(payment.monthKey);
-      bucket.totalCents += payment.amountCents;
-      if (payment.isOverdue) bucket.overdueCents += payment.amountCents;
-      bucket.payments.push(payment);
     }
 
     const months = Array.from(byMonth.values()).sort((a, b) => {
@@ -354,7 +360,7 @@
       summary: {
         invoiceCount: filtered.length,
         installmentPlansCount,
-        paymentsCount: allPayments.length,
+        paymentsCount,
         totalRemainingCents,
         overdueCents,
         overdueCount,
@@ -364,7 +370,8 @@
         currentMonthKey
       },
       months,
-      invoices: filtered
+      invoices: filtered,
+      paymentsByInvoiceId
     };
   }
 
@@ -385,6 +392,7 @@
     }
 
     const currentMonthKey = options.currentMonthKey || currentLocalMonthKey();
+    const paymentsMap = options.paymentsByInvoiceId instanceof Map ? options.paymentsByInvoiceId : null;
     let selectedCount = 0;
     let totalRemainingCents = 0;
     let monthlyRateCents = 0;
@@ -398,7 +406,7 @@
       if (inv.isInstallment && inv.currentAmountCents > 0) {
         monthlyRateCents += inv.currentAmountCents;
       }
-      const payments = expandInvoicePayments(inv);
+      const payments = paymentsMap?.get(inv.id) || expandInvoicePayments(inv);
       eliminatedPaymentsCount += payments.length;
       for (const p of payments) {
         if (p.monthKey === currentMonthKey) {
@@ -684,6 +692,7 @@
     .kpi { padding: 10px 12px; }
     .kpi span { display: block; font-size: 12px; color: #666; }
     .kpi strong { font-size: 16px; }
+    .kpi .kpi-sub { font-size: 11px; margin-top: 2px; }
     .card { margin-bottom: 14px; overflow: hidden; }
     .card-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; background: #fafafa; border-bottom: 1px solid #e2e2e2; }
     .card-head h2 { margin: 0; font-size: 15px; }
@@ -710,7 +719,7 @@
       <div class="kpi"><span>Gesamt offen</span><strong>${escapeHtml(formatEuroCents(s.totalRemainingCents))}</strong></div>
       <div class="kpi"><span>Überfällig</span><strong class="${s.overdueCents > 0 ? 'red' : ''}">${escapeHtml(formatEuroCents(s.overdueCents))}</strong></div>
       <div class="kpi"><span>Diesen Monat</span><strong>${escapeHtml(formatEuroCents(s.thisMonthCents))}</strong></div>
-      <div class="kpi"><span>Rechnungen / Raten</span><strong>${s.invoiceCount} / ${s.installmentPlansCount}</strong></div>
+      <div class="kpi"><span>Rechnungen / Raten</span><strong>${escapeHtml(`${s.invoiceCount} (${s.installmentPlansCount} Raten)`)}</strong><span class="kpi-sub">${escapeHtml(`${s.paymentsCount} Zahlungen offen`)}</span></div>
     </section>
     ${monthSections || '<p>Keine Zahlungen vorhanden.</p>'}
   </div>
@@ -724,17 +733,14 @@
     parseGermanDate,
     getWeekendTag,
     addMonthsClamped,
-    parseProgressDescription,
     normalizeInvoiceFields,
     parseInvoiceListDocument,
     extractNextExpandUrl,
     expandInvoicePayments,
-    compareByDueDate,
     sortInvoices,
     buildSummaryAndCalendar,
     summarizeSelectedInvoices,
     formatLocalDateIso,
-    currentLocalMonthKey,
     formatMonthTitle,
     safeOttoUrl,
     isOpenTabActiveInDoc,

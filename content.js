@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 (() => {
   'use strict';
 
@@ -196,7 +197,8 @@
 
     const summary = state.prefs.activeView === 'invoices' && view
       ? Parser.summarizeSelectedInvoices(view.invoices, state.selectedInvoiceIds, {
-          currentMonthKey: view.summary.currentMonthKey
+          currentMonthKey: view.summary.currentMonthKey,
+          paymentsByInvoiceId: view.paymentsByInvoiceId
         })
       : null;
 
@@ -409,6 +411,7 @@
 
     const refreshBtn = el('button', 'otto-cal-btn otto-cal-btn--primary', 'Aktualisieren');
     refreshBtn.type = 'button';
+    refreshBtn.classList.toggle('is-loading', state.isLoading);
     refreshBtn.disabled = state.isLoading;
     refreshBtn.addEventListener('click', () => refreshInvoices(true));
 
@@ -681,7 +684,6 @@
     if (!container) return;
 
     const nativeContent = container.querySelector('.pui-tab-content');
-    const calTabHeading = container.querySelector('[data-otto-cal-tab-item]');
     const calTabLink = container.querySelector('a[data-qa="otto-cal-tab"]');
     const nativeTabs = container.querySelectorAll('.pui-invoice-list__tab:not([data-otto-cal-tab-item])');
 
@@ -706,7 +708,6 @@
         refreshInvoices(false);
       }
     } else {
-      calTabHeading?.classList.remove('pui-invoice-list__tab--active');
       calTabLink?.classList.remove('pui-invoice-list__tab--active');
       calTabLink?.setAttribute('aria-selected', 'false');
       calTabLink?.setAttribute('aria-controls', 'otto-cal-root');
@@ -749,6 +750,10 @@
     calLink.style.textDecoration = 'none';
   }
 
+  let cachedTabItem = null;
+  let cachedRoot = null;
+  let injectScheduled = false;
+
   function ensureInjected() {
     const container = document.querySelector('#pui-invoice-list');
     const switcher = container?.querySelector('[data-pui-component="pui-tab-switcher"]');
@@ -761,10 +766,11 @@
     }
 
     let created = false;
+    let tabItem = switcher.querySelector('[data-otto-cal-tab-item]');
 
-    if (!switcher.querySelector('[data-otto-cal-tab-item]')) {
-      const h2 = el('h2', 'pui-flex-col pui-invoice-list__tab oc-headline-50');
-      h2.setAttribute('data-otto-cal-tab-item', '1');
+    if (!tabItem) {
+      tabItem = el('h2', 'pui-flex-col pui-invoice-list__tab oc-headline-50');
+      tabItem.setAttribute('data-otto-cal-tab-item', '1');
       const link = el('a', 'pui-invoice-list__tab--link oc-p-75', 'KALENDER');
       link.href = '#otto-kalender';
       link.setAttribute('data-qa', 'otto-cal-tab');
@@ -775,11 +781,12 @@
         e.stopPropagation();
         if (!state.isCalendarActive) setCalendarMode(true);
       });
-      h2.append(link);
-      switcher.append(h2);
-      syncTabTypography(switcher, h2, link);
+      tabItem.append(link);
+      switcher.append(tabItem);
+      syncTabTypography(switcher, tabItem, link);
       created = true;
     }
+    cachedTabItem = tabItem;
 
     if (!switcher.dataset.ottoCalBound) {
       switcher.dataset.ottoCalBound = '1';
@@ -792,13 +799,18 @@
       });
     }
 
-    if (!container.querySelector('#otto-cal-root')) {
-      const root = el('div');
+    let root = container.querySelector('#otto-cal-root');
+    if (!root) {
+      root = el('div');
       root.id = 'otto-cal-root';
+      root.setAttribute('role', 'tabpanel');
       if (!state.isCalendarActive) root.classList.add('otto-cal-hidden');
       container.append(root);
       created = true;
+    } else if (!root.hasAttribute('role')) {
+      root.setAttribute('role', 'tabpanel');
     }
+    cachedRoot = root;
 
     if (created && state.isCalendarActive) {
       setCalendarMode(true);
@@ -824,11 +836,18 @@
 
     ensureInjected();
 
-    // Observe document.body so full SPA container swaps do not detach the observer.
+    // Observe document.body so full SPA swaps never detach it, with O(1) ref check + rAF coalescing.
     const host = document.body || document.documentElement;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : cb => setTimeout(cb, 0);
     const observer = new MutationObserver(() => {
-      if (document.querySelector('[data-otto-cal-tab-item]') && document.getElementById('otto-cal-root')) return;
-      ensureInjected();
+      if (cachedTabItem?.isConnected && cachedRoot?.isConnected) return;
+      if (injectScheduled) return;
+      injectScheduled = true;
+      raf(() => {
+        injectScheduled = false;
+        if (cachedTabItem?.isConnected && cachedRoot?.isConnected) return;
+        ensureInjected();
+      });
     });
     observer.observe(host, { childList: true, subtree: true });
   }
