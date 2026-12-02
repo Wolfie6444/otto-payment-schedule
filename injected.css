@@ -1,0 +1,405 @@
+.otto-cal-hidden {
+  display: none !important;
+}
+
+[data-otto-cal-tab-item] {
+  margin: 0;
+  padding: 0;
+}
+
+[data-otto-cal-tab-item] > a[data-qa="otto-cal-tab"] {
+  text-decoration: none;
+  color: #666666;
+}
+
+[data-otto-cal-tab-item] > a[data-qa="otto-cal-tab"]:hover {
+  color: #212121;
+}
+
+[data-otto-cal-tab-item] > a[data-qa="otto-cal-tab"].pui-invoice-list__tab--active {
+  color: #212121;
+  border-bottom: 2px solid #212121;
+}
+
+.otto-cal-tab-deactivated,
+.otto-cal-tab-deactivated > a {
+  border-bottom-color: transparent !important;
+  box-shadow: none !important;
+  background-image: none !important;
+  text-decoration: none !important;
+}
+
+.otto-cal-tab-deactivated > a {
+  color: #666666 !important;
+}
+
+.otto-cal-tab-deactivated::after,
+.otto-cal-tab-deactivated::before,
+.otto-cal-tab-deactivated > a::after,
+.otto-cal-tab-deactivated > a::before {
+  display: none !important;
+  content: none !important;
+  background: transparent !important;
+  border-color: transparent !important;
+}
+
+#otto-cal-root {
+  --oc-cal-surface: var(--oc-semantic-color-canvas-background, #ffffff);
+  --oc-cal-surface-alt: #f7f7f7;
+  --oc-cal-border: #e2e2e2;
+  --oc-cal-text: var(--oc-semantic-color-text-default, #212121);
+  --oc-cal-muted: #666666;
+  --oc-cal-red: var(--oc-semantic-color-background-sale, #dc001d);
+  --oc-cal-red-hover: #b80018;
+  --oc-cal-red-bg: #fdebed;
+  --oc-cal-green: var(--oc-semantic-color-background-strong-success, #227642);
+  --oc-cal-green-bg: #ebf6ef;
+  --oc-cal-info: #1a549e;
+  --oc-cal-info-bg: #eaf1fb;
+  --oc-cal-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+
+  font-family: var(--oc-base-font-otto-sans, "OTTOSans", Arial, Helvetica, sans-serif);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--oc-cal-text);
+  margin-top: 12px;
+}
+
+#otto-cal-root *,
+#otto-cal-root *::before,
+#otto-cal-root *::after {
+  box-sizing: border-box;
+}
+
+.otto-cal-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  background: var(--oc-cal-surface);
+  border: 1px solid var(--oc-cal-border);
+  border-radius: 8px;
+  box-shadow: var(--oc-cal-shadow);
+}
+
+.otto-cal-toolbar-left,
+.otto-cal-toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.otto-cal-meta {
+  font-size: 12px;
+  color: var(--oc-cal-muted);
+}
+
+.otto-cal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--oc-cal-border);
+  background: var(--oc-cal-surface);
+  color: var(--oc-cal-text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.otto-cal-btn:hover:not(:disabled) {
+  background: var(--oc-cal-surface-alt);
+}
+
+.otto-cal-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.otto-cal-btn--primary {
+  background: var(--oc-cal-red);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.otto-cal-btn--primary:hover:not(:disabled) {
+  background: var(--oc-cal-red-hover);
+}
+
+.otto-cal-banner {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--oc-cal-green);
+  background: var(--oc-cal-green-bg);
+  color: var(--oc-cal-green);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.otto-cal-banner--error {
+  border-color: var(--oc-cal-red);
+  background: var(--oc-cal-red-bg);
+  color: var(--oc-cal-red);
+}
+
+.otto-cal-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.otto-cal-kpi {
+  background: var(--oc-cal-surface);
+  border: 1px solid var(--oc-cal-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  box-shadow: var(--oc-cal-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.otto-cal-kpi--danger.has-overdue {
+  border-color: var(--oc-cal-red);
+  background: var(--oc-cal-red-bg);
+}
+
+.otto-cal-kpi-label {
+  font-size: 12px;
+  color: var(--oc-cal-muted);
+}
+
+.otto-cal-kpi-value {
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.otto-cal-kpi--danger.has-overdue .otto-cal-kpi-value {
+  color: var(--oc-cal-red);
+}
+
+.otto-cal-subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.otto-cal-view-pills {
+  display: inline-flex;
+  background: var(--oc-cal-surface);
+  border: 1px solid var(--oc-cal-border);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: var(--oc-cal-shadow);
+}
+
+.otto-cal-view-btn {
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--oc-cal-muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+
+.otto-cal-view-btn.is-active {
+  color: var(--oc-cal-text);
+  border-bottom-color: var(--oc-cal-red);
+}
+
+.otto-cal-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  accent-color: var(--oc-cal-red);
+}
+
+.otto-cal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.otto-cal-month {
+  background: var(--oc-cal-surface);
+  border: 1px solid var(--oc-cal-border);
+  border-radius: 8px;
+  box-shadow: var(--oc-cal-shadow);
+  overflow: hidden;
+}
+
+.otto-cal-month-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.otto-cal-month-summary::-webkit-details-marker {
+  display: none;
+}
+
+.otto-cal-month-summary:hover {
+  background: var(--oc-cal-surface-alt);
+}
+
+.otto-cal-month-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.otto-cal-chevron {
+  font-size: 11px;
+  color: var(--oc-cal-muted);
+  transition: transform 0.12s ease;
+}
+
+.otto-cal-month[open] .otto-cal-chevron {
+  transform: rotate(90deg);
+}
+
+.otto-cal-month-total {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.otto-cal-rows {
+  border-top: 1px solid var(--oc-cal-border);
+}
+
+.otto-cal-row {
+  display: grid;
+  grid-template-columns: 112px 1fr auto;
+  align-items: start;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--oc-cal-border);
+}
+
+.otto-cal-row:last-child {
+  border-bottom: none;
+}
+
+.otto-cal-row-amount {
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.otto-cal-row-amount--overdue {
+  color: var(--oc-cal-red);
+}
+
+.otto-cal-row-main {
+  min-width: 0;
+}
+
+.otto-cal-row-title {
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+
+.otto-cal-row-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--oc-cal-muted);
+}
+
+.otto-cal-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--oc-cal-surface-alt);
+  color: var(--oc-cal-text);
+}
+
+.otto-cal-badge--overdue {
+  background: var(--oc-cal-red-bg);
+  color: var(--oc-cal-red);
+}
+
+.otto-cal-badge--paid {
+  background: var(--oc-cal-info-bg);
+  color: var(--oc-cal-info);
+}
+
+.otto-cal-progress {
+  display: block;
+  width: 100%;
+  max-width: 280px;
+  height: 5px;
+  margin-top: 6px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  accent-color: var(--oc-cal-green);
+}
+
+.otto-cal-detail-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--oc-cal-text);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.otto-cal-detail-link:hover {
+  background: var(--oc-cal-surface-alt);
+}
+
+.otto-cal-empty {
+  text-align: center;
+  padding: 28px 16px;
+  color: var(--oc-cal-muted);
+  background: var(--oc-cal-surface);
+  border: 1px dashed var(--oc-cal-border);
+  border-radius: 8px;
+}
+
+@media (max-width: 600px) {
+  .otto-cal-row {
+    grid-template-columns: 1fr auto;
+  }
+
+  .otto-cal-row-amount {
+    grid-column: 1 / -1;
+  }
+}

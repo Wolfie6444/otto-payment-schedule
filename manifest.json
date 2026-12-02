@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "OTTO Календарь счетов",
+  "version": "2.0.0",
+  "description": "Добавляет вкладку KALENDER на страницу счетов OTTO с помесячным календарём платежей, рассрочками и экспортом в HTML/CSV.",
+  "permissions": [
+    "storage"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.otto.de/myaccount/invoices*"
+      ],
+      "css": [
+        "injected.css"
+      ],
+      "js": [
+        "parser.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

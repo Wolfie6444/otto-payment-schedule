@@ -1,0 +1,542 @@
+(() => {
+  'use strict';
+
+  if (globalThis.__ottoInvoicesContentLoaded) return;
+  globalThis.__ottoInvoicesContentLoaded = true;
+
+  const PREFS_KEY = 'ottoUiPrefs';
+  const MAX_PAGES = 25;
+  const Parser = globalThis.OttoParser;
+
+  const TIME_FMT = new Intl.DateTimeFormat('de-DE', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+
+  const state = {
+    isCalendarActive: false,
+    isLoading: false,
+    error: '',
+    banner: '',
+    snapshot: null,
+    lastNativeActiveQa: 'pui-invoice-list-tab-open',
+    monthOpenState: new Map(),
+    prefs: {
+      includeMarkedAsPaid: true,
+      activeView: 'calendar'
+    }
+  };
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function isInvoiceListPage(doc) {
+    return Boolean(
+      doc.querySelector('#pui-invoice-list') ||
+      doc.querySelector('[data-qa="pui-invoice-list-tab-open"]')
+    );
+  }
+
+  async function fetchHtmlDocument(urlPath) {
+    const absUrl = new URL(urlPath, location.origin).href;
+    const response = await fetch(absUrl, { credentials: 'include' });
+    if (response.url.includes('/customer-identity/login')) {
+      throw new Error('AUTH_REQUIRED');
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP_${response.status}`);
+    }
+    const html = await response.text();
+    return new DOMParser().parseFromString(html, 'text/html');
+  }
+
+  async function collectAllOpenInvoices() {
+    if (!Parser) throw new Error('PARSER_MISSING');
+    if (!isInvoiceListPage(document)) {
+      throw new Error('INVOICE_LIST_NOT_FOUND');
+    }
+
+    const isOpenActive = Parser.isOpenTabActiveInDoc(document, {
+      search: location.search,
+      isCalendarActive: state.isCalendarActive,
+      lastNativeActiveQa: state.lastNativeActiveQa
+    });
+    const { invoices, pagesFetched } = await Parser.collectPaginatedOpenInvoices({
+      initialDoc: document,
+      isOpenActive,
+      fetchDoc: fetchHtmlDocument,
+      maxPages: MAX_PAGES
+    });
+
+    return {
+      invoices,
+      fetchedAt: new Date().toISOString(),
+      pagesFetched
+    };
+  }
+
+  function downloadTextFile(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportReport(format) {
+    if (!state.snapshot) return;
+    const view = Parser.buildSummaryAndCalendar(state.snapshot.invoices || [], {
+      includeMarkedAsPaid: state.prefs.includeMarkedAsPaid
+    });
+    const stamp = Parser.formatLocalDateIso();
+    if (format === 'csv') {
+      downloadTextFile(`otto-zahlungen-${stamp}.csv`, Parser.buildPaymentsCsv(view), 'text/csv;charset=utf-8');
+    } else {
+      downloadTextFile(
+        `otto-zahlungen-${stamp}.html`,
+        Parser.buildPaymentsHtml(view, state.snapshot.fetchedAt),
+        'text/html;charset=utf-8'
+      );
+    }
+  }
+
+  async function savePrefs() {
+    try {
+      if (chrome?.storage?.local) {
+        await chrome.storage.local.set({ [PREFS_KEY]: state.prefs });
+      }
+    } catch {
+      // Extension context may be invalidated after an update while the tab stays open.
+    }
+  }
+
+  function makeDetailLink(detailPath) {
+    const href = Parser.safeOttoUrl(detailPath);
+    if (!href) return null;
+    const link = el('a', 'otto-cal-detail-link', 'Details →');
+    link.href = href;
+    return link;
+  }
+
+  function buildPaymentRow({ amountCents, isOverdue, title, metaParts, badges, progress, detailPath }) {
+    const row = el('div', 'otto-cal-row');
+    const amountEl = el(
+      'div',
+      isOverdue ? 'otto-cal-row-amount otto-cal-row-amount--overdue' : 'otto-cal-row-amount',
+      Parser.formatEuroCents(amountCents)
+    );
+
+    const main = el('div', 'otto-cal-row-main');
+    main.append(el('div', 'otto-cal-row-title', title));
+
+    const sub = el('div', 'otto-cal-row-sub');
+    for (const badge of badges) {
+      sub.append(el('span', badge.cls, badge.text));
+    }
+    for (const text of metaParts) {
+      if (text) sub.append(el('span', null, text));
+    }
+    main.append(sub);
+
+    if (progress) {
+      const bar = document.createElement('progress');
+      bar.className = 'otto-cal-progress';
+      bar.max = progress.max;
+      bar.value = progress.value;
+      main.append(bar);
+    }
+
+    const link = makeDetailLink(detailPath);
+    row.append(amountEl, main, link || el('span'));
+    return row;
+  }
+
+  function renderPanel() {
+    const root = document.getElementById('otto-cal-root');
+    if (!root) return;
+
+    root.classList.toggle('otto-cal-hidden', !state.isCalendarActive);
+    if (!state.isCalendarActive) return;
+
+    const focusedControl = document.activeElement && root.contains(document.activeElement)
+      ? document.activeElement.getAttribute('data-otto-cal-control')
+      : null;
+
+    root.textContent = '';
+
+    // Toolbar
+    const toolbar = el('div', 'otto-cal-toolbar');
+    const left = el('div', 'otto-cal-toolbar-left');
+    const metaText = state.isLoading
+      ? 'Lade Rechnungen…'
+      : state.snapshot
+        ? `Aktualisiert: ${TIME_FMT.format(new Date(state.snapshot.fetchedAt))} (Seiten: ${state.snapshot.pagesFetched})`
+        : 'Keine Daten';
+    left.append(el('span', 'otto-cal-meta', metaText));
+
+    const right = el('div', 'otto-cal-toolbar-right');
+    const hasInvoices = Boolean(state.snapshot?.invoices?.length);
+    const htmlBtn = el('button', 'otto-cal-btn', 'HTML');
+    htmlBtn.type = 'button';
+    htmlBtn.disabled = !hasInvoices;
+    htmlBtn.addEventListener('click', () => exportReport('html'));
+
+    const csvBtn = el('button', 'otto-cal-btn', 'CSV');
+    csvBtn.type = 'button';
+    csvBtn.disabled = !hasInvoices;
+    csvBtn.addEventListener('click', () => exportReport('csv'));
+
+    const refreshBtn = el('button', 'otto-cal-btn otto-cal-btn--primary', 'Aktualisieren');
+    refreshBtn.type = 'button';
+    refreshBtn.disabled = state.isLoading;
+    refreshBtn.addEventListener('click', () => refreshInvoices(true));
+
+    right.append(htmlBtn, csvBtn, refreshBtn);
+    toolbar.append(left, right);
+    root.append(toolbar);
+
+    if (state.error) {
+      root.append(el('div', 'otto-cal-banner otto-cal-banner--error', state.error));
+    } else if (state.banner) {
+      root.append(el('div', 'otto-cal-banner', state.banner));
+    }
+
+    if (!state.snapshot) {
+      root.append(el('p', 'otto-cal-empty', state.isLoading ? 'Offene Rechnungen werden geladen…' : 'Keine Rechnungen geladen.'));
+      return;
+    }
+
+    const view = Parser.buildSummaryAndCalendar(state.snapshot.invoices, {
+      includeMarkedAsPaid: state.prefs.includeMarkedAsPaid
+    });
+    const s = view.summary;
+
+    // KPI grid
+    const kpis = el('div', 'otto-cal-kpis');
+    const makeKpi = (label, val, danger) => {
+      const card = el('div', danger ? 'otto-cal-kpi otto-cal-kpi--danger' : 'otto-cal-kpi');
+      if (danger && s.overdueCents > 0) card.classList.add('has-overdue');
+      card.append(el('span', 'otto-cal-kpi-label', label), el('strong', 'otto-cal-kpi-value', val));
+      return card;
+    };
+    kpis.append(
+      makeKpi('Gesamt offen', Parser.formatEuroCents(s.totalRemainingCents), false),
+      makeKpi('Überfällig', Parser.formatEuroCents(s.overdueCents), true),
+      makeKpi('Diesen Monat', Parser.formatEuroCents(s.thisMonthCents), false),
+      makeKpi('Rechnungen / Raten', `${s.invoiceCount} / ${s.installmentPlansCount}`, false)
+    );
+    root.append(kpis);
+
+    // Subbar: Calendar/Invoices switch + Marked-as-paid filter
+    const subbar = el('div', 'otto-cal-subbar');
+    const pills = el('div', 'otto-cal-view-pills');
+    const calBtn = el('button', 'otto-cal-view-btn', 'Monatskalender');
+    calBtn.type = 'button';
+    calBtn.setAttribute('data-otto-cal-control', 'view-calendar');
+    calBtn.classList.toggle('is-active', state.prefs.activeView === 'calendar');
+    calBtn.addEventListener('click', async () => {
+      state.prefs.activeView = 'calendar';
+      renderPanel();
+      await savePrefs();
+    });
+
+    const invBtn = el('button', 'otto-cal-view-btn', 'Alle Rechnungen');
+    invBtn.type = 'button';
+    invBtn.setAttribute('data-otto-cal-control', 'view-invoices');
+    invBtn.classList.toggle('is-active', state.prefs.activeView === 'invoices');
+    invBtn.addEventListener('click', async () => {
+      state.prefs.activeView = 'invoices';
+      renderPanel();
+      await savePrefs();
+    });
+    pills.append(calBtn, invBtn);
+
+    const label = el('label', 'otto-cal-checkbox');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.setAttribute('data-otto-cal-control', 'include-paid');
+    cb.checked = state.prefs.includeMarkedAsPaid;
+    cb.addEventListener('change', async () => {
+      state.prefs.includeMarkedAsPaid = cb.checked;
+      renderPanel();
+      await savePrefs();
+    });
+    const hint = s.markedAsPaidCount > 0
+      ? ` (${s.markedAsPaidCount} Stk., ${Parser.formatEuroCents(s.markedAsPaidTotalCents)})`
+      : '';
+    label.append(cb, document.createTextNode(`«Als bezahlt markiert» einbeziehen${hint}`));
+
+    subbar.append(pills, label);
+    root.append(subbar);
+
+    // List content
+    const list = el('div', 'otto-cal-list');
+    if (state.prefs.activeView === 'calendar') {
+      if (!view.months.length) {
+        list.append(el('p', 'otto-cal-empty', 'Keine offenen Zahlungen für den aktuellen Filter.'));
+      } else {
+        view.months.forEach((bucket, idx) => {
+          const details = el('details', 'otto-cal-month');
+          const defaultOpen = bucket.overdueCents > 0 || bucket.monthKey === s.currentMonthKey || idx < 2;
+          details.open = state.monthOpenState.has(bucket.monthKey)
+            ? state.monthOpenState.get(bucket.monthKey)
+            : defaultOpen;
+          details.addEventListener('toggle', () => {
+            state.monthOpenState.set(bucket.monthKey, details.open);
+          });
+          const summary = el('summary', 'otto-cal-month-summary');
+          const mLeft = el('div', 'otto-cal-month-left');
+          mLeft.append(
+            el('span', 'otto-cal-chevron', '▶'),
+            el('span', null, Parser.formatMonthTitle(bucket.monthKey)),
+            el('span', 'otto-cal-meta', `(${bucket.payments.length})`)
+          );
+          if (bucket.overdueCents > 0) {
+            mLeft.append(el('span', 'otto-cal-badge otto-cal-badge--overdue', 'überfällig'));
+          }
+          summary.append(mLeft, el('span', 'otto-cal-month-total', Parser.formatEuroCents(bucket.totalCents)));
+          details.append(summary);
+
+          const rows = el('div', 'otto-cal-rows');
+          for (const p of bucket.payments) {
+            const badges = [];
+            if (p.rateLabel) {
+              badges.push({
+                cls: p.isOverdue ? 'otto-cal-badge otto-cal-badge--overdue' : 'otto-cal-badge',
+                text: p.rateLabel
+              });
+            }
+            if (p.markedAsPaid) {
+              badges.push({ cls: 'otto-cal-badge otto-cal-badge--paid', text: 'Als bezahlt markiert' });
+            }
+            rows.append(buildPaymentRow({
+              amountCents: p.amountCents,
+              isOverdue: p.isOverdue,
+              title: p.title,
+              badges,
+              metaParts: [p.dueDate ? p.dueDate.label : 'Datum unbekannt', p.seller ? `Verkäufer: ${p.seller}` : ''],
+              detailPath: p.detailPath
+            }));
+          }
+          details.append(rows);
+          list.append(details);
+        });
+      }
+    } else {
+      if (!view.invoices.length) {
+        list.append(el('p', 'otto-cal-empty', 'Keine offenen Rechnungen für den aktuellen Filter.'));
+      } else {
+        const card = el('div', 'otto-cal-month');
+        const rows = el('div', 'otto-cal-rows');
+        rows.style.borderTop = 'none';
+        const sorted = [...view.invoices].sort(Parser.compareByDueDate);
+        for (const inv of sorted) {
+          const badges = [
+            { cls: inv.isOverdue ? 'otto-cal-badge otto-cal-badge--overdue' : 'otto-cal-badge', text: inv.status1 || 'Offen' }
+          ];
+          if (inv.markedAsPaid) {
+            badges.push({ cls: 'otto-cal-badge otto-cal-badge--paid', text: 'Als bezahlt markiert' });
+          }
+          const rateHint = inv.isInstallment && inv.currentAmountCents != null && inv.totalRemainingCents !== inv.currentAmountCents
+            ? `Rate: ${Parser.formatEuroCents(inv.currentAmountCents)}`
+            : '';
+          rows.append(buildPaymentRow({
+            amountCents: inv.totalRemainingCents,
+            isOverdue: inv.isOverdue,
+            title: inv.title,
+            badges,
+            metaParts: [inv.status2, inv.progressText, rateHint, inv.seller ? `Verkäufer: ${inv.seller}` : ''],
+            progress: inv.currentRate && inv.totalRates ? { value: Math.max(0, inv.currentRate - 1), max: inv.totalRates } : null,
+            detailPath: inv.detailPath
+          }));
+        }
+        card.append(rows);
+        list.append(card);
+      }
+    }
+
+    root.append(list);
+
+    if (focusedControl) {
+      root.querySelector(`[data-otto-cal-control="${focusedControl}"]`)?.focus();
+    }
+  }
+
+  async function refreshInvoices(showSuccessBanner = false) {
+    state.isLoading = true;
+    state.error = '';
+    if (!showSuccessBanner) state.banner = '';
+    renderPanel();
+    try {
+      const snapshot = await collectAllOpenInvoices();
+      state.snapshot = snapshot;
+      state.banner = showSuccessBanner ? `Synchronisiert: ${snapshot.invoices.length} Rechnungen.` : '';
+    } catch (err) {
+      state.error = err?.message === 'AUTH_REQUIRED'
+        ? 'Sitzung abgelaufen – bitte erneut bei OTTO anmelden.'
+        : `Rechnungen konnten nicht geladen werden (${err?.message || String(err)}).`;
+    } finally {
+      state.isLoading = false;
+      renderPanel();
+    }
+  }
+
+  function setCalendarMode(active) {
+    state.isCalendarActive = active;
+    const container = document.querySelector('#pui-invoice-list');
+    if (!container) return;
+
+    const nativeContent = container.querySelector('.pui-tab-content');
+    const calTabHeading = container.querySelector('[data-otto-cal-tab-item]');
+    const calTabLink = container.querySelector('a[data-qa="otto-cal-tab"]');
+    const nativeTabs = container.querySelectorAll('.pui-invoice-list__tab:not([data-otto-cal-tab-item])');
+
+    if (active) {
+      for (const h2 of nativeTabs) {
+        const hasActive = h2.classList.contains('pui-invoice-list__tab--active') ||
+          Boolean(h2.querySelector('.pui-invoice-list__tab--active'));
+        if (hasActive) {
+          const qa = h2.querySelector('a[data-qa]')?.getAttribute('data-qa');
+          if (qa) state.lastNativeActiveQa = qa;
+        }
+        h2.classList.remove('pui-invoice-list__tab--active');
+        h2.querySelectorAll('.pui-invoice-list__tab--active').forEach(el => el.classList.remove('pui-invoice-list__tab--active'));
+        h2.classList.add('otto-cal-tab-deactivated');
+      }
+      calTabLink?.classList.add('pui-invoice-list__tab--active');
+      nativeContent?.classList.add('otto-cal-hidden');
+      renderPanel();
+      if (!state.snapshot && !state.isLoading) {
+        refreshInvoices(false);
+      }
+    } else {
+      calTabHeading?.classList.remove('pui-invoice-list__tab--active');
+      calTabLink?.classList.remove('pui-invoice-list__tab--active');
+      for (const h2 of nativeTabs) {
+        h2.classList.remove('otto-cal-tab-deactivated');
+      }
+      nativeContent?.classList.remove('otto-cal-hidden');
+      const root = document.getElementById('otto-cal-root');
+      if (root) root.classList.add('otto-cal-hidden');
+      const hasActiveNative = Array.from(nativeTabs).some(
+        h2 => h2.classList.contains('pui-invoice-list__tab--active') || Boolean(h2.querySelector('.pui-invoice-list__tab--active'))
+      );
+      if (!hasActiveNative && state.lastNativeActiveQa) {
+        container.querySelector(`a[data-qa="${state.lastNativeActiveQa}"]`)?.classList.add('pui-invoice-list__tab--active');
+      }
+    }
+  }
+
+  function syncTabTypography(switcher, calH2, calLink) {
+    const inactiveLink = switcher.querySelector('.pui-invoice-list__tab:not([data-otto-cal-tab-item]) a:not(.pui-invoice-list__tab--active)');
+    const refLink = inactiveLink || switcher.querySelector('.pui-invoice-list__tab:not([data-otto-cal-tab-item]) a');
+    const refH2 = refLink?.closest('.pui-invoice-list__tab');
+    if (!refLink || !refH2) return;
+
+    const h2Style = getComputedStyle(refH2);
+    calH2.style.fontFamily = h2Style.fontFamily;
+    calH2.style.fontSize = h2Style.fontSize;
+    calH2.style.lineHeight = h2Style.lineHeight;
+    calH2.style.letterSpacing = h2Style.letterSpacing;
+    calH2.style.flex = h2Style.flex;
+    calH2.style.textAlign = h2Style.textAlign;
+
+    const linkStyle = getComputedStyle(refLink);
+    calLink.style.fontFamily = linkStyle.fontFamily;
+    calLink.style.fontSize = linkStyle.fontSize;
+    calLink.style.lineHeight = linkStyle.lineHeight;
+    calLink.style.letterSpacing = linkStyle.letterSpacing;
+    calLink.style.padding = linkStyle.padding;
+    calLink.style.display = linkStyle.display;
+    calLink.style.textDecoration = 'none';
+  }
+
+  function ensureInjected() {
+    const container = document.querySelector('#pui-invoice-list');
+    const switcher = container?.querySelector('[data-pui-component="pui-tab-switcher"]');
+    if (!container || !switcher) return;
+
+    if (!state.isCalendarActive) {
+      const activeNativeLink = switcher.querySelector('.pui-invoice-list__tab:not([data-otto-cal-tab-item]) a.pui-invoice-list__tab--active');
+      const activeQa = activeNativeLink?.getAttribute('data-qa');
+      if (activeQa) state.lastNativeActiveQa = activeQa;
+    }
+
+    let created = false;
+
+    if (!switcher.querySelector('[data-otto-cal-tab-item]')) {
+      const h2 = el('h2', 'pui-flex-col pui-invoice-list__tab oc-headline-50');
+      h2.setAttribute('data-otto-cal-tab-item', '1');
+      const link = el('a', 'pui-invoice-list__tab--link oc-p-75', 'KALENDER');
+      link.href = '#otto-kalender';
+      link.setAttribute('data-qa', 'otto-cal-tab');
+      link.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!state.isCalendarActive) setCalendarMode(true);
+      });
+      h2.append(link);
+      switcher.append(h2);
+      syncTabTypography(switcher, h2, link);
+      created = true;
+    }
+
+    if (!switcher.dataset.ottoCalBound) {
+      switcher.dataset.ottoCalBound = '1';
+      switcher.addEventListener('click', e => {
+        const nativeLink = e.target.closest('a[data-qa="pui-invoice-list-tab-open"], a[data-qa="pui-invoice-list-tab-all"]');
+        if (nativeLink) {
+          state.lastNativeActiveQa = nativeLink.getAttribute('data-qa') || state.lastNativeActiveQa;
+          setCalendarMode(false);
+        }
+      });
+    }
+
+    if (!container.querySelector('#otto-cal-root')) {
+      const root = el('div');
+      root.id = 'otto-cal-root';
+      if (!state.isCalendarActive) root.classList.add('otto-cal-hidden');
+      container.append(root);
+      created = true;
+    }
+
+    if (created && state.isCalendarActive) {
+      setCalendarMode(true);
+    }
+  }
+
+  async function init() {
+    try {
+      if (chrome?.storage?.local) {
+        const stored = await chrome.storage.local.get(PREFS_KEY);
+        if (stored[PREFS_KEY]) {
+          state.prefs = { ...state.prefs, ...stored[PREFS_KEY] };
+        }
+      }
+    } catch {
+      // Ignore storage errors and keep default in-memory preferences.
+    }
+
+    ensureInjected();
+
+    // OTTO's pui-click-loader swaps DOM inside #pui-invoice-list / loader wrapper on tab switches.
+    const host = document.querySelector('[data-qa="pui-client-side-loader"]') || document.querySelector('#pui-invoice-list') || document.body;
+    const observer = new MutationObserver(() => {
+      if (document.querySelector('[data-otto-cal-tab-item]') && document.getElementById('otto-cal-root')) return;
+      ensureInjected();
+    });
+    observer.observe(host, { childList: true, subtree: true });
+  }
+
+  init();
+})();
