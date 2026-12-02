@@ -6,6 +6,13 @@
 
   const PREFS_KEY = 'ottoUiPrefs';
   const MAX_PAGES = 25;
+  const VALID_INVOICE_SORTS = new Set(['due_asc', 'remaining_asc', 'remaining_desc', 'rate_desc']);
+  const INVOICE_SORT_OPTIONS = [
+    ['due_asc', 'Fälligkeit'],
+    ['remaining_asc', 'Kleinster Restbetrag'],
+    ['remaining_desc', 'Größter Restbetrag'],
+    ['rate_desc', 'Höchste Rate']
+  ];
   const Parser = globalThis.OttoParser;
 
   const TIME_FMT = new Intl.DateTimeFormat('de-DE', {
@@ -27,7 +34,8 @@
     monthOpenState: new Map(),
     prefs: {
       includeMarkedAsPaid: true,
-      activeView: 'calendar'
+      activeView: 'calendar',
+      invoiceSort: 'due_asc'
     }
   };
 
@@ -140,6 +148,8 @@
     const stamp = Parser.formatLocalDateIso();
     if (format === 'csv') {
       downloadTextFile(`otto-zahlungen-${stamp}.csv`, Parser.buildPaymentsCsv(view), 'text/csv;charset=utf-8');
+    } else if (format === 'ics') {
+      downloadTextFile(`otto-zahlungen-${stamp}.ics`, Parser.buildPaymentsIcs(view), 'text/calendar;charset=utf-8');
     } else {
       downloadTextFile(
         `otto-zahlungen-${stamp}.html`,
@@ -167,7 +177,7 @@
     return link;
   }
 
-  function buildPaymentRow({ amountCents, isOverdue, title, metaParts, badges, progress, detailPath }) {
+  function buildPaymentRow({ amountCents, isOverdue, title, metaParts, weekendTag, badges, progress, detailPath }) {
     const row = el('div', 'otto-cal-row');
     const amountEl = el(
       'div',
@@ -182,9 +192,19 @@
     for (const badge of badges) {
       sub.append(el('span', badge.cls, badge.text));
     }
-    for (const text of metaParts) {
-      if (text) sub.append(el('span', null, text));
-    }
+    metaParts.forEach((text, idx) => {
+      if (!text) return;
+      if (idx === 0 && weekendTag) {
+        const wrap = el('span', 'otto-cal-date-with-badge');
+        wrap.append(el('span', null, text));
+        const wb = el('span', 'otto-cal-weekend-badge', weekendTag);
+        wb.title = 'Wochenende – Abbuchung meist am nächsten Bankarbeitstag';
+        wrap.append(wb);
+        sub.append(wrap);
+      } else {
+        sub.append(el('span', null, text));
+      }
+    });
     main.append(sub);
 
     if (progress) {
@@ -213,6 +233,12 @@
 
     root.textContent = '';
 
+    const view = state.snapshot
+      ? Parser.buildSummaryAndCalendar(state.snapshot.invoices, {
+          includeMarkedAsPaid: state.prefs.includeMarkedAsPaid
+        })
+      : null;
+
     // Toolbar
     const toolbar = el('div', 'otto-cal-toolbar');
     const left = el('div', 'otto-cal-toolbar-left');
@@ -225,6 +251,10 @@
 
     const right = el('div', 'otto-cal-toolbar-right');
     const hasInvoices = Boolean(state.snapshot?.invoices?.length);
+    const hasDatedPayments = Boolean(
+      view?.months?.some(bucket => bucket.monthKey !== 'unknown' && bucket.payments.length > 0)
+    );
+
     const htmlBtn = el('button', 'otto-cal-btn', 'HTML');
     htmlBtn.type = 'button';
     htmlBtn.disabled = !hasInvoices;
@@ -235,38 +265,47 @@
     csvBtn.disabled = !hasInvoices;
     csvBtn.addEventListener('click', () => exportReport('csv'));
 
+    const icsBtn = el('button', 'otto-cal-btn', 'ICS');
+    icsBtn.type = 'button';
+    icsBtn.setAttribute('data-otto-cal-control', 'export-ics');
+    icsBtn.disabled = !hasDatedPayments;
+    icsBtn.addEventListener('click', () => exportReport('ics'));
+
     const refreshBtn = el('button', 'otto-cal-btn otto-cal-btn--primary', 'Aktualisieren');
     refreshBtn.type = 'button';
     refreshBtn.disabled = state.isLoading;
     refreshBtn.addEventListener('click', () => refreshInvoices(true));
 
-    right.append(htmlBtn, csvBtn, refreshBtn);
+    right.append(htmlBtn, csvBtn, icsBtn, refreshBtn);
     toolbar.append(left, right);
     root.append(toolbar);
 
     if (state.error) {
-      root.append(el('div', 'otto-cal-banner otto-cal-banner--error', state.error));
+      const errBanner = el('div', 'otto-cal-banner otto-cal-banner--error', state.error);
+      errBanner.setAttribute('role', 'alert');
+      root.append(errBanner);
     } else if (state.banner) {
-      root.append(el('div', 'otto-cal-banner', state.banner));
+      const okBanner = el('div', 'otto-cal-banner', state.banner);
+      okBanner.setAttribute('role', 'status');
+      okBanner.setAttribute('aria-live', 'polite');
+      root.append(okBanner);
     }
     if (state.snapshot?.truncated) {
-      root.append(
-        el(
-          'div',
-          'otto-cal-banner otto-cal-banner--warning',
-          `Hinweis: Seitenlimit (${MAX_PAGES}) erreicht – weitere Rechnungen konnten nicht geladen werden, Gesamtsummen sind möglicherweise unvollständig.`
-        )
+      const warnBanner = el(
+        'div',
+        'otto-cal-banner otto-cal-banner--warning',
+        `Hinweis: Seitenlimit (${MAX_PAGES}) erreicht – weitere Rechnungen konnten nicht geladen werden, Gesamtsummen sind möglicherweise unvollständig.`
       );
+      warnBanner.setAttribute('role', 'status');
+      warnBanner.setAttribute('aria-live', 'polite');
+      root.append(warnBanner);
     }
 
-    if (!state.snapshot) {
+    if (!view) {
       root.append(el('p', 'otto-cal-empty', state.isLoading ? 'Offene Rechnungen werden geladen…' : 'Keine Rechnungen geladen.'));
       return;
     }
 
-    const view = Parser.buildSummaryAndCalendar(state.snapshot.invoices, {
-      includeMarkedAsPaid: state.prefs.includeMarkedAsPaid
-    });
     const s = view.summary;
 
     // KPI grid
@@ -317,6 +356,27 @@
     });
     pills.append(calBtn, invBtn);
 
+    const subbarRight = el('div', 'otto-cal-subbar-controls');
+    if (state.prefs.activeView === 'invoices') {
+      const sortSelect = document.createElement('select');
+      sortSelect.className = 'otto-cal-sort-select';
+      sortSelect.setAttribute('data-otto-cal-control', 'invoice-sort');
+      sortSelect.setAttribute('aria-label', 'Sortierung');
+      for (const [val, text] of INVOICE_SORT_OPTIONS) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = text;
+        sortSelect.append(opt);
+      }
+      sortSelect.value = VALID_INVOICE_SORTS.has(state.prefs.invoiceSort) ? state.prefs.invoiceSort : 'due_asc';
+      sortSelect.addEventListener('change', async () => {
+        state.prefs.invoiceSort = VALID_INVOICE_SORTS.has(sortSelect.value) ? sortSelect.value : 'due_asc';
+        renderPanel();
+        await savePrefs();
+      });
+      subbarRight.append(sortSelect);
+    }
+
     const label = el('label', 'otto-cal-checkbox');
     const cb = document.createElement('input');
     cb.type = 'checkbox';
@@ -332,7 +392,8 @@
       : '';
     label.append(cb, document.createTextNode(`«Als bezahlt markiert» einbeziehen${hint}`));
 
-    subbar.append(pills, label);
+    subbarRight.append(label);
+    subbar.append(pills, subbarRight);
     root.append(subbar);
 
     // List content
@@ -352,8 +413,10 @@
           });
           const summary = el('summary', 'otto-cal-month-summary');
           const mLeft = el('div', 'otto-cal-month-left');
+          const chevron = el('span', 'otto-cal-chevron', '▶');
+          chevron.setAttribute('aria-hidden', 'true');
           mLeft.append(
-            el('span', 'otto-cal-chevron', '▶'),
+            chevron,
             el('span', null, Parser.formatMonthTitle(bucket.monthKey)),
             el('span', 'otto-cal-meta', `(${bucket.payments.length})`)
           );
@@ -380,6 +443,7 @@
               isOverdue: p.isOverdue,
               title: p.title,
               badges,
+              weekendTag: Parser.getWeekendTag(p.dueDate),
               metaParts: [p.dueDate ? p.dueDate.label : 'Datum unbekannt', p.seller ? `Verkäufer: ${p.seller}` : ''],
               detailPath: p.detailPath
             }));
@@ -395,7 +459,7 @@
         const card = el('div', 'otto-cal-month');
         const rows = el('div', 'otto-cal-rows');
         rows.style.borderTop = 'none';
-        const sorted = [...view.invoices].sort(Parser.compareByDueDate);
+        const sorted = Parser.sortInvoices(view.invoices, state.prefs.invoiceSort);
         for (const inv of sorted) {
           const badges = [
             { cls: inv.isOverdue ? 'otto-cal-badge otto-cal-badge--overdue' : 'otto-cal-badge', text: inv.status1 || 'Offen' }
@@ -411,6 +475,7 @@
             isOverdue: inv.isOverdue,
             title: inv.title,
             badges,
+            weekendTag: Parser.getWeekendTag(inv.dueDate),
             metaParts: [inv.status2, inv.progressText, rateHint, inv.seller ? `Verkäufer: ${inv.seller}` : ''],
             progress: inv.currentRate && inv.totalRates ? { value: Math.max(0, inv.currentRate - 1), max: inv.totalRates } : null,
             detailPath: inv.detailPath
@@ -484,6 +549,8 @@
         h2.classList.add('otto-cal-tab-deactivated');
       }
       calTabLink?.classList.add('pui-invoice-list__tab--active');
+      calTabLink?.setAttribute('aria-selected', 'true');
+      calTabLink?.setAttribute('aria-controls', 'otto-cal-root');
       nativeContent?.classList.add('otto-cal-hidden');
       renderPanel();
       if (!state.snapshot && !state.isLoading) {
@@ -492,6 +559,8 @@
     } else {
       calTabHeading?.classList.remove('pui-invoice-list__tab--active');
       calTabLink?.classList.remove('pui-invoice-list__tab--active');
+      calTabLink?.setAttribute('aria-selected', 'false');
+      calTabLink?.setAttribute('aria-controls', 'otto-cal-root');
       for (const h2 of nativeTabs) {
         h2.classList.remove('otto-cal-tab-deactivated');
       }
@@ -550,6 +619,8 @@
       const link = el('a', 'pui-invoice-list__tab--link oc-p-75', 'KALENDER');
       link.href = '#otto-kalender';
       link.setAttribute('data-qa', 'otto-cal-tab');
+      link.setAttribute('aria-controls', 'otto-cal-root');
+      link.setAttribute('aria-selected', state.isCalendarActive ? 'true' : 'false');
       link.addEventListener('click', e => {
         e.preventDefault();
         e.stopPropagation();
@@ -589,8 +660,13 @@
     try {
       if (chrome?.storage?.local) {
         const stored = await chrome.storage.local.get(PREFS_KEY);
-        if (stored[PREFS_KEY]) {
-          state.prefs = { ...state.prefs, ...stored[PREFS_KEY] };
+        if (stored[PREFS_KEY] && typeof stored[PREFS_KEY] === 'object') {
+          const loaded = stored[PREFS_KEY];
+          state.prefs = {
+            includeMarkedAsPaid: loaded.includeMarkedAsPaid !== false,
+            activeView: loaded.activeView === 'invoices' ? 'invoices' : 'calendar',
+            invoiceSort: VALID_INVOICE_SORTS.has(loaded.invoiceSort) ? loaded.invoiceSort : 'due_asc'
+          };
         }
       }
     } catch {

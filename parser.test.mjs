@@ -489,3 +489,125 @@ test('formatMonthTitle and formatLocalDateIso handle edge values safely', () => 
   assert.equal(Parser.formatMonthTitle('2026-12'), 'Dezember 2026');
   assert.match(Parser.formatLocalDateIso(new Date(2026, 0, 5, 0, 30)), /^2026-01-05$/);
 });
+
+test('getWeekendTag identifies Saturday and Sunday strictly in UTC', () => {
+  assert.equal(Parser.getWeekendTag(Parser.parseGermanDate('Fällig am 05.12.2026')), 'Sa');
+  assert.equal(Parser.getWeekendTag(Parser.parseGermanDate('Fällig am 13.12.2026')), 'So');
+  assert.equal(Parser.getWeekendTag(Parser.parseGermanDate('Fällig am 02.12.2026')), null);
+  assert.equal(Parser.getWeekendTag(null), null);
+});
+
+test('sortInvoices supports all 4 sort modes without mutating input', () => {
+  const overdueSmall = Parser.normalizeInvoiceFields({
+    id: 'inv-a',
+    amountText: '5,00 €',
+    status1: 'Zahle schnellstmöglich',
+    status2: 'Überfällig seit 01.12.2026'
+  });
+  const laterHuge = Parser.normalizeInvoiceFields({
+    id: 'inv-b',
+    amountText: '20,00 €',
+    status1: 'Offene Rate 1 von 5',
+    status2: 'Fällig am 20.12.2026',
+    progressText: 'Insgesamt offen: 100,00 €'
+  });
+  const soonerMedium = Parser.normalizeInvoiceFields({
+    id: 'inv-c',
+    amountText: '30,00 €',
+    status1: 'Offen',
+    status2: 'Fällig am 10.12.2026'
+  });
+  const input = [laterHuge, soonerMedium, overdueSmall];
+  const snapshotOrder = input.map(i => i.id);
+
+  assert.deepEqual(Parser.sortInvoices(input, 'due_asc').map(i => i.id), ['inv-a', 'inv-c', 'inv-b']);
+  assert.deepEqual(Parser.sortInvoices(input, 'unknown-mode').map(i => i.id), ['inv-a', 'inv-c', 'inv-b']);
+  assert.deepEqual(Parser.sortInvoices(input, 'remaining_asc').map(i => i.id), ['inv-a', 'inv-c', 'inv-b']);
+  assert.deepEqual(Parser.sortInvoices(input, 'remaining_desc').map(i => i.id), ['inv-b', 'inv-c', 'inv-a']);
+  assert.deepEqual(Parser.sortInvoices(input, 'rate_desc').map(i => i.id), ['inv-c', 'inv-b', 'inv-a']);
+  assert.deepEqual(input.map(i => i.id), snapshotOrder);
+});
+
+test('buildPaymentsIcs generates valid RFC 5545 calendar with grouping, escaping, DST/boundary DTEND and UTF-8 folding', () => {
+  const yearEnd1 = Parser.normalizeInvoiceFields({
+    id: 'ics-1',
+    amountText: '12,34 €',
+    status1: 'Offen',
+    status2: 'Fällig am 31.12.2026',
+    products: ['Bücherregal €; groß, inkl. Zubehör \\ Sonderedition'],
+    seller: 'Verkäufer: Müller & Söhne GmbH; DE'
+  });
+  const yearEnd2 = Parser.normalizeInvoiceFields({
+    id: 'ics-2',
+    amountText: '20,00 €',
+    status1: 'Offene Rate 1 von 2',
+    status2: 'Fällig am 31.12.2026',
+    progressText: 'Insgesamt offen: 40,00 €',
+    products: ['Wärmepumpe äöüß mit extra langem Titel für den 75-Byte-Umbruch €€€'],
+    seller: 'Verkäufer: OTTO'
+  });
+  const febEnd = Parser.normalizeInvoiceFields({
+    id: 'ics-3',
+    amountText: '15,00 €',
+    status1: 'Offen',
+    status2: 'Fällig am 28.02.2027',
+    products: ['Artikel Feb'],
+    seller: 'Verkäufer: OTTO'
+  });
+  const undated = Parser.normalizeInvoiceFields({
+    id: 'ics-4',
+    amountText: '9,99 €',
+    status1: 'Offen',
+    status2: 'Demnächst',
+    products: ['Ohne Datum']
+  });
+
+  const view = Parser.buildSummaryAndCalendar([yearEnd1, yearEnd2, febEnd, undated], {
+    currentMonthKey: '2026-12'
+  });
+  const ics = Parser.buildPaymentsIcs(view, new Date('2026-12-02T08:00:00Z'));
+
+  assert.ok(ics.endsWith('\r\n'));
+  assert.ok(!ics.includes('Ohne Datum'));
+  assert.ok(ics.includes('BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OTTO Kalender//DE\r\nCALSCALE:GREGORIAN\r\nX-WR-CALNAME:OTTO Zahlungen\r\n'));
+  assert.ok(ics.includes('DTSTAMP:20261202T080000Z\r\n'));
+
+  const physicalLines = ics.slice(0, -2).split('\r\n');
+  for (const line of physicalLines) {
+    assert.ok(Buffer.byteLength(line, 'utf8') <= 75, `Line exceeds 75 bytes: ${line}`);
+    assert.equal(Buffer.from(line, 'utf8').toString('utf8'), line);
+  }
+
+  const unfolded = ics.replace(/\r\n /g, '');
+  assert.equal((unfolded.match(/BEGIN:VEVENT/g) || []).length, 3);
+  assert.ok(unfolded.includes('UID:otto-pay-20261231@otto-cal.local\r\n'));
+  assert.ok(unfolded.includes('DTSTART;VALUE=DATE:20261231\r\nDTEND;VALUE=DATE:20270101\r\n'));
+  const fmtIcs = cents => Parser.formatEuroCents(cents).replace(/,/g, '\\,');
+  assert.ok(unfolded.includes(`SUMMARY:OTTO Zahlungen (2): ${fmtIcs(3234)}\r\n`));
+  assert.ok(unfolded.includes('TRANSP:TRANSPARENT\r\n'));
+  assert.ok(unfolded.includes('Bücherregal €\\; groß\\, inkl. Zubehör \\\\ Sonderedition'));
+  assert.ok(unfolded.includes('[Müller & Söhne GmbH\\; DE]'));
+  assert.ok(unfolded.includes('DTSTART;VALUE=DATE:20270228\r\nDTEND;VALUE=DATE:20270301\r\n'));
+  assert.ok(unfolded.includes(`SUMMARY:OTTO Zahlung: ${fmtIcs(1500)}\r\n`));
+});
+
+test('buildPaymentsHtml includes weekend tags Sa and So next to due dates', () => {
+  const sat = Parser.normalizeInvoiceFields({
+    id: 'wk-1',
+    amountText: '10,00 €',
+    status1: 'Offen',
+    status2: 'Fällig am 05.12.2026',
+    products: ['Samstag']
+  });
+  const sun = Parser.normalizeInvoiceFields({
+    id: 'wk-2',
+    amountText: '20,00 €',
+    status1: 'Offen',
+    status2: 'Fällig am 13.12.2026',
+    products: ['Sonntag']
+  });
+  const view = Parser.buildSummaryAndCalendar([sat, sun], { currentMonthKey: '2026-12' });
+  const html = Parser.buildPaymentsHtml(view, '2026-12-02T08:00:00Z');
+  assert.ok(html.includes('(Sa)'));
+  assert.ok(html.includes('(So)'));
+});

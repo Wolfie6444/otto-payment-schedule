@@ -251,11 +251,40 @@
     return formatLocalDateIso(now).slice(0, 7);
   }
 
+  function getWeekendTag(dateParts) {
+    if (!dateParts || !dateParts.year || !dateParts.month || !dateParts.day) return null;
+    const dow = new Date(Date.UTC(dateParts.year, dateParts.month - 1, dateParts.day)).getUTCDay();
+    if (dow === 6) return 'Sa';
+    if (dow === 0) return 'So';
+    return null;
+  }
+
   function compareByDueDate(a, b) {
     if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
     const isoA = a.dueDate ? a.dueDate.iso : '9999-99-99';
     const isoB = b.dueDate ? b.dueDate.iso : '9999-99-99';
     return isoA.localeCompare(isoB);
+  }
+
+  function sortInvoices(invoices, sortBy = 'due_asc') {
+    const list = [...(invoices || [])];
+    const compareIds = (a, b) => String(a.id || '').localeCompare(String(b.id || ''));
+    const remainingOf = inv => inv.totalRemainingCents ?? inv.currentAmountCents ?? 0;
+    const rateOf = inv => (inv.currentAmountCents > 0 ? inv.currentAmountCents : remainingOf(inv));
+    const dueCmp = (a, b) => compareByDueDate(a, b) || compareIds(a, b);
+    const remDescCmp = (a, b) => (remainingOf(b) - remainingOf(a)) || dueCmp(a, b);
+
+    switch (sortBy) {
+      case 'remaining_asc':
+        return list.sort((a, b) => (remainingOf(a) - remainingOf(b)) || dueCmp(a, b));
+      case 'remaining_desc':
+        return list.sort(remDescCmp);
+      case 'rate_desc':
+        return list.sort((a, b) => (rateOf(b) - rateOf(a)) || remDescCmp(a, b));
+      case 'due_asc':
+      default:
+        return list.sort(dueCmp);
+    }
   }
 
   function buildSummaryAndCalendar(invoices, options = {}) {
@@ -465,6 +494,94 @@
     };
   }
 
+  function escapeIcsText(value) {
+    return String(value ?? '')
+      .replace(/\\/g, '\\\\')
+      .replace(/\r\n|\r|\n/g, '\\n')
+      .replace(/;/g, '\\;')
+      .replace(/,/g, '\\,');
+  }
+
+  function foldIcsLine(line) {
+    const out = [];
+    let current = '';
+    let bytes = 0;
+    for (const ch of line) {
+      const cp = ch.codePointAt(0);
+      const chBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      if (bytes + chBytes > 75 && current.length > 0) {
+        out.push(current);
+        current = ` ${ch}`;
+        bytes = 1 + chBytes;
+      } else {
+        current += ch;
+        bytes += chBytes;
+      }
+    }
+    if (current) out.push(current);
+    return out.join('\r\n');
+  }
+
+  function buildPaymentsIcs(view, now = new Date()) {
+    const stampDate = now instanceof Date ? now : new Date(now);
+    const dtstamp = `${stampDate.getUTCFullYear()}${pad2(stampDate.getUTCMonth() + 1)}${pad2(stampDate.getUTCDate())}T${pad2(stampDate.getUTCHours())}${pad2(stampDate.getUTCMinutes())}${pad2(stampDate.getUTCSeconds())}Z`;
+
+    const byDate = new Map();
+    for (const bucket of view.months || []) {
+      if (bucket.monthKey === 'unknown') continue;
+      for (const p of bucket.payments || []) {
+        if (!p.dueDate || !p.dueDate.iso) continue;
+        if (!byDate.has(p.dueDate.iso)) byDate.set(p.dueDate.iso, []);
+        byDate.get(p.dueDate.iso).push(p);
+      }
+    }
+
+    const lines = [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//OTTO Kalender//DE',
+      'CALSCALE:GREGORIAN',
+      'X-WR-CALNAME:OTTO Zahlungen'
+    ];
+
+    const sortedDates = Array.from(byDate.keys()).sort((a, b) => a.localeCompare(b));
+    for (const iso of sortedDates) {
+      const dayPayments = byDate.get(iso);
+      const { year, month, day } = dayPayments[0].dueDate;
+      const startYmd = `${year}${pad2(month)}${pad2(day)}`;
+      const nextUtc = new Date(Date.UTC(year, month - 1, day + 1));
+      const endYmd = `${nextUtc.getUTCFullYear()}${pad2(nextUtc.getUTCMonth() + 1)}${pad2(nextUtc.getUTCDate())}`;
+
+      const dayTotalCents = dayPayments.reduce((sum, p) => sum + (p.amountCents || 0), 0);
+      const summaryText = dayPayments.length === 1
+        ? `OTTO Zahlung: ${formatEuroCents(dayTotalCents)}`
+        : `OTTO Zahlungen (${dayPayments.length}): ${formatEuroCents(dayTotalCents)}`;
+
+      const cleanInline = s => String(s || '').replace(/\r\n|\r|\n/g, ' ').trim();
+      const descItems = dayPayments.map(p => {
+        const ratePart = cleanInline(p.rateLabel) ? ` (${cleanInline(p.rateLabel)})` : '';
+        const sellerPart = cleanInline(p.seller) ? ` [${cleanInline(p.seller)}]` : '';
+        return `- ${formatEuroCents(p.amountCents || 0)} | ${cleanInline(p.title) || 'OTTO Rechnung'}${ratePart}${sellerPart}`;
+      });
+      descItems.push(`Gesamt: ${formatEuroCents(dayTotalCents)}`);
+
+      lines.push(
+        'BEGIN:VEVENT',
+        `UID:otto-pay-${startYmd}@otto-cal.local`,
+        `DTSTAMP:${dtstamp}`,
+        `DTSTART;VALUE=DATE:${startYmd}`,
+        `DTEND;VALUE=DATE:${endYmd}`,
+        `SUMMARY:${escapeIcsText(summaryText)}`,
+        `DESCRIPTION:${escapeIcsText(descItems.join('\n'))}`,
+        'TRANSP:TRANSPARENT',
+        'END:VEVENT'
+      );
+    }
+
+    lines.push('END:VCALENDAR');
+    return `${lines.map(foldIcsLine).join('\r\n')}\r\n`;
+  }
+
   function buildPaymentsHtml(view, fetchedAt) {
     const s = view.summary;
     const generated = fetchedAt ? new Date(fetchedAt).toLocaleString('de-DE') : new Date().toLocaleString('de-DE');
@@ -473,12 +590,16 @@
       const trs = bucket.payments.map(p => {
         const url = safeOttoUrl(p.detailPath);
         const linkHtml = url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">Details</a>` : '—';
+        const weekendTag = getWeekendTag(p.dueDate);
+        const dateHtml = p.dueDate
+          ? `${escapeHtml(p.dueDate.label)}${weekendTag ? ` <span class="badge">${escapeHtml(`(${weekendTag})`)}</span>` : ''}`
+          : '—';
         const badges = [
           p.rateLabel ? `<span class="badge ${p.isOverdue ? 'badge-red' : ''}">${escapeHtml(p.rateLabel)}</span>` : '',
           p.markedAsPaid ? '<span class="badge badge-blue">Als bezahlt markiert</span>' : ''
         ].filter(Boolean).join(' ');
         return `<tr>
-          <td>${escapeHtml(p.dueDate ? p.dueDate.label : '—')}</td>
+          <td>${dateHtml}</td>
           <td>${escapeHtml(p.title)}</td>
           <td>${badges}</td>
           <td class="num ${p.isOverdue ? 'red' : ''}">${escapeHtml(formatEuroCents(p.amountCents))}</td>
@@ -553,6 +674,7 @@
     parseEuroAmount,
     formatEuroCents,
     parseGermanDate,
+    getWeekendTag,
     addMonthsClamped,
     parseProgressDescription,
     normalizeInvoiceFields,
@@ -560,6 +682,7 @@
     extractNextExpandUrl,
     expandInvoicePayments,
     compareByDueDate,
+    sortInvoices,
     buildSummaryAndCalendar,
     formatLocalDateIso,
     currentLocalMonthKey,
@@ -568,6 +691,7 @@
     isOpenTabActiveInDoc,
     collectPaginatedOpenInvoices,
     buildPaymentsCsv,
+    buildPaymentsIcs,
     buildPaymentsHtml
   };
 
