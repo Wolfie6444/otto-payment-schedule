@@ -611,3 +611,81 @@ test('buildPaymentsHtml includes weekend tags Sa and So next to due dates', () =
   assert.ok(html.includes('(Sa)'));
   assert.ok(html.includes('(So)'));
 });
+
+test('summarizeSelectedInvoices calculates buyout totals, monthly rate relief, current month and ignored IDs', () => {
+  const rateA = Parser.normalizeInvoiceFields({
+    id: 'sel-a',
+    amountText: '10,00 €',
+    status1: 'Offene Rate 10 von 12',
+    status2: 'Fällig am 02.12.2026',
+    progressText: 'Insgesamt offen: 35,00 €',
+    markedAsPaid: false
+  });
+  const rateB = Parser.normalizeInvoiceFields({
+    id: 'sel-b',
+    amountText: '5,00 €',
+    status1: 'Offene Rate 11 von 12',
+    status2: 'Fällig am 15.12.2026',
+    progressText: 'Insgesamt offen: 11,50 €',
+    markedAsPaid: true
+  });
+  const singleC = Parser.normalizeInvoiceFields({
+    id: 'sel-c',
+    amountText: '49,90 €',
+    status1: 'Offen',
+    status2: 'Fällig am 20.12.2026',
+    markedAsPaid: false
+  });
+  const all = [rateA, rateB, singleC];
+
+  const emptyZero = {
+    selectedCount: 0,
+    totalRemainingCents: 0,
+    monthlyRateCents: 0,
+    thisMonthCents: 0,
+    eliminatedPaymentsCount: 0
+  };
+  assert.deepEqual(Parser.summarizeSelectedInvoices(all, new Set(), { currentMonthKey: '2026-12' }), emptyZero);
+  assert.deepEqual(Parser.summarizeSelectedInvoices(all, [], { currentMonthKey: '2026-12' }), emptyZero);
+  assert.deepEqual(Parser.summarizeSelectedInvoices(all, ['does-not-exist'], { currentMonthKey: '2026-12' }), emptyZero);
+
+  // Multiple installments (including Schlussrate: 35,00 + 11,50 = 46,50)
+  assert.deepEqual(
+    Parser.summarizeSelectedInvoices(all, new Set(['sel-a', 'sel-b']), { currentMonthKey: '2026-12' }),
+    {
+      selectedCount: 2,
+      totalRemainingCents: 4650,
+      monthlyRateCents: 1500,
+      thisMonthCents: 1500,
+      eliminatedPaymentsCount: 5
+    }
+  );
+
+  // Mixed installment + single invoice: single adds to total/thisMonth/payments but NOT monthlyRateCents
+  assert.deepEqual(
+    Parser.summarizeSelectedInvoices(all, ['sel-a', 'sel-c'], { currentMonthKey: '2026-12' }),
+    {
+      selectedCount: 2,
+      totalRemainingCents: 8490,
+      monthlyRateCents: 1000,
+      thisMonthCents: 5990,
+      eliminatedPaymentsCount: 4
+    }
+  );
+
+  // Hidden marked-as-paid invoice filtered out of view.invoices is ignored even if still selected in memory
+  const unpaidOnlyView = Parser.buildSummaryAndCalendar(all, {
+    includeMarkedAsPaid: false,
+    currentMonthKey: '2026-12'
+  });
+  assert.deepEqual(
+    Parser.summarizeSelectedInvoices(unpaidOnlyView.invoices, new Set(['sel-a', 'sel-b']), { currentMonthKey: '2026-12' }),
+    {
+      selectedCount: 1,
+      totalRemainingCents: 3500,
+      monthlyRateCents: 1000,
+      thisMonthCents: 1000,
+      eliminatedPaymentsCount: 3
+    }
+  );
+});

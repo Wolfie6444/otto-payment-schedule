@@ -368,6 +368,54 @@
     };
   }
 
+  function summarizeSelectedInvoices(invoices, selectedIds, options = {}) {
+    const idSet = selectedIds instanceof Set
+      ? selectedIds
+      : Array.isArray(selectedIds)
+        ? new Set(selectedIds)
+        : null;
+    if (!idSet || idSet.size === 0 || !Array.isArray(invoices) || invoices.length === 0) {
+      return {
+        selectedCount: 0,
+        totalRemainingCents: 0,
+        monthlyRateCents: 0,
+        thisMonthCents: 0,
+        eliminatedPaymentsCount: 0
+      };
+    }
+
+    const currentMonthKey = options.currentMonthKey || currentLocalMonthKey();
+    let selectedCount = 0;
+    let totalRemainingCents = 0;
+    let monthlyRateCents = 0;
+    let thisMonthCents = 0;
+    let eliminatedPaymentsCount = 0;
+
+    for (const inv of invoices) {
+      if (!inv || !idSet.has(inv.id)) continue;
+      selectedCount += 1;
+      totalRemainingCents += inv.totalRemainingCents ?? inv.currentAmountCents ?? 0;
+      if (inv.isInstallment && inv.currentAmountCents > 0) {
+        monthlyRateCents += inv.currentAmountCents;
+      }
+      const payments = expandInvoicePayments(inv);
+      eliminatedPaymentsCount += payments.length;
+      for (const p of payments) {
+        if (p.monthKey === currentMonthKey) {
+          thisMonthCents += p.amountCents || 0;
+        }
+      }
+    }
+
+    return {
+      selectedCount,
+      totalRemainingCents,
+      monthlyRateCents,
+      thisMonthCents,
+      eliminatedPaymentsCount
+    };
+  }
+
   function escapeHtml(value) {
     return String(value ?? '')
       .replace(/&/g, '&amp;')
@@ -684,6 +732,7 @@
     compareByDueDate,
     sortInvoices,
     buildSummaryAndCalendar,
+    summarizeSelectedInvoices,
     formatLocalDateIso,
     currentLocalMonthKey,
     formatMonthTitle,

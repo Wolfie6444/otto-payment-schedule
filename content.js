@@ -30,6 +30,8 @@
     snapshot: null,
     refreshSeq: 0,
     activeRefreshController: null,
+    selectedInvoiceIds: new Set(),
+    lastSelectedInvoiceId: null,
     lastNativeActiveQa: 'pui-invoice-list-tab-open',
     monthOpenState: new Map(),
     prefs: {
@@ -177,8 +179,119 @@
     return link;
   }
 
-  function buildPaymentRow({ amountCents, isOverdue, title, metaParts, weekendTag, badges, progress, detailPath }) {
+  function syncSelectionUi(view) {
+    const root = document.getElementById('otto-cal-root');
+    if (!root) return;
+
+    for (const row of root.querySelectorAll('.otto-cal-row--selectable[data-invoice-id]')) {
+      const id = row.getAttribute('data-invoice-id');
+      const isSelected = state.selectedInvoiceIds.has(id);
+      row.classList.toggle('otto-cal-row--selected', isSelected);
+      const cb = row.querySelector('.otto-cal-select-cb');
+      if (cb) cb.checked = isSelected;
+    }
+
+    const bar = document.getElementById('otto-cal-selection-bar');
+    if (!bar) return;
+
+    const summary = state.prefs.activeView === 'invoices' && view
+      ? Parser.summarizeSelectedInvoices(view.invoices, state.selectedInvoiceIds, {
+          currentMonthKey: view.summary.currentMonthKey
+        })
+      : null;
+
+    if (!summary || summary.selectedCount === 0) {
+      bar.classList.add('otto-cal-hidden');
+      bar.textContent = '';
+      return;
+    }
+
+    bar.classList.remove('otto-cal-hidden');
+    bar.textContent = '';
+
+    const main = el('div', 'otto-cal-selbar-main');
+    const amountBlock = el('div', 'otto-cal-selbar-total');
+    amountBlock.setAttribute('aria-live', 'polite');
+    amountBlock.append(
+      el('span', 'otto-cal-selbar-label', 'Auswahl zum Ablösen'),
+      el('strong', 'otto-cal-selbar-amount', Parser.formatEuroCents(summary.totalRemainingCents))
+    );
+
+    const summaryParts = [
+      `${summary.selectedCount} ${summary.selectedCount === 1 ? 'Rechnung' : 'Rechnungen'}`
+    ];
+    if (summary.monthlyRateCents > 0) {
+      summaryParts.push(`−${Parser.formatEuroCents(summary.monthlyRateCents)} / Monat`);
+    }
+    if (summary.thisMonthCents > 0) {
+      summaryParts.push(`davon ${Parser.formatEuroCents(summary.thisMonthCents)} diesen Monat`);
+    }
+    summaryParts.push(
+      `${summary.eliminatedPaymentsCount} ${summary.eliminatedPaymentsCount === 1 ? 'Zahlung' : 'Zahlungen'} weniger`
+    );
+    const details = el('div', 'otto-cal-selbar-details', summaryParts.join(' · '));
+
+    main.append(amountBlock, details);
+
+    const clearBtn = el('button', 'otto-cal-btn otto-cal-selbar-clear', 'Zurücksetzen');
+    clearBtn.type = 'button';
+    clearBtn.setAttribute('data-otto-cal-control', 'clear-selection');
+    clearBtn.addEventListener('click', () => {
+      state.selectedInvoiceIds.clear();
+      state.lastSelectedInvoiceId = null;
+      syncSelectionUi(view);
+    });
+
+    bar.append(main, clearBtn);
+  }
+
+  function toggleInvoiceSelection(invoiceId, shiftKey, displayedInvoices, view) {
+    const targetSelected = !state.selectedInvoiceIds.has(invoiceId);
+    const orderedIds = displayedInvoices.map(inv => inv.id);
+    const currentIdx = orderedIds.indexOf(invoiceId);
+    const anchorIdx = state.lastSelectedInvoiceId ? orderedIds.indexOf(state.lastSelectedInvoiceId) : -1;
+
+    if (shiftKey && anchorIdx !== -1 && currentIdx !== -1) {
+      const start = Math.min(anchorIdx, currentIdx);
+      const end = Math.max(anchorIdx, currentIdx);
+      for (let i = start; i <= end; i++) {
+        if (targetSelected) {
+          state.selectedInvoiceIds.add(orderedIds[i]);
+        } else {
+          state.selectedInvoiceIds.delete(orderedIds[i]);
+        }
+      }
+    } else if (targetSelected) {
+      state.selectedInvoiceIds.add(invoiceId);
+    } else {
+      state.selectedInvoiceIds.delete(invoiceId);
+    }
+
+    state.lastSelectedInvoiceId = invoiceId;
+    syncSelectionUi(view);
+  }
+
+  function buildPaymentRow({
+    amountCents,
+    isOverdue,
+    title,
+    metaParts,
+    weekendTag,
+    badges,
+    progress,
+    detailPath,
+    selectable = false,
+    invoiceId = '',
+    isSelected = false,
+    onSelectToggle = null
+  }) {
     const row = el('div', 'otto-cal-row');
+    if (selectable) {
+      row.classList.add('otto-cal-row--selectable');
+      if (isSelected) row.classList.add('otto-cal-row--selected');
+      row.setAttribute('data-invoice-id', invoiceId);
+    }
+
     const amountEl = el(
       'div',
       isOverdue ? 'otto-cal-row-amount otto-cal-row-amount--overdue' : 'otto-cal-row-amount',
@@ -216,7 +329,30 @@
     }
 
     const link = makeDetailLink(detailPath);
-    row.append(amountEl, main, link || el('span'));
+    if (selectable && onSelectToggle) {
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'otto-cal-select-cb';
+      cb.checked = Boolean(isSelected);
+      cb.setAttribute('aria-label', `Rechnung auswählen: ${title}`);
+      cb.addEventListener('click', e => {
+        e.stopPropagation();
+        onSelectToggle(e.shiftKey);
+      });
+      row.addEventListener('mousedown', e => {
+        if (e.shiftKey && !e.target.closest('a, button, input, label')) {
+          e.preventDefault();
+        }
+      });
+      row.addEventListener('click', e => {
+        if (e.target.closest('a, button, input, label')) return;
+        if (window.getSelection?.()?.toString()) return;
+        onSelectToggle(e.shiftKey);
+      });
+      row.append(cb, amountEl, main, link || el('span'));
+    } else {
+      row.append(amountEl, main, link || el('span'));
+    }
     return row;
   }
 
@@ -456,9 +592,7 @@
       if (!view.invoices.length) {
         list.append(el('p', 'otto-cal-empty', 'Keine offenen Rechnungen für den aktuellen Filter.'));
       } else {
-        const card = el('div', 'otto-cal-month');
-        const rows = el('div', 'otto-cal-rows');
-        rows.style.borderTop = 'none';
+        const rows = el('div', 'otto-cal-invoice-rows');
         const sorted = Parser.sortInvoices(view.invoices, state.prefs.invoiceSort);
         for (const inv of sorted) {
           const badges = [
@@ -478,15 +612,23 @@
             weekendTag: Parser.getWeekendTag(inv.dueDate),
             metaParts: [inv.status2, inv.progressText, rateHint, inv.seller ? `Verkäufer: ${inv.seller}` : ''],
             progress: inv.currentRate && inv.totalRates ? { value: Math.max(0, inv.currentRate - 1), max: inv.totalRates } : null,
-            detailPath: inv.detailPath
+            detailPath: inv.detailPath,
+            selectable: true,
+            invoiceId: inv.id,
+            isSelected: state.selectedInvoiceIds.has(inv.id),
+            onSelectToggle: shiftKey => toggleInvoiceSelection(inv.id, shiftKey, sorted, view)
           }));
         }
-        card.append(rows);
-        list.append(card);
+        list.append(rows);
       }
     }
 
     root.append(list);
+
+    const selBar = el('div', 'otto-cal-selection-bar otto-cal-hidden');
+    selBar.id = 'otto-cal-selection-bar';
+    root.append(selBar);
+    syncSelectionUi(view);
 
     if (focusedControl) {
       root.querySelector(`[data-otto-cal-control="${focusedControl}"]`)?.focus();
@@ -509,6 +651,13 @@
       const snapshot = await collectAllOpenInvoices({ signal: controller.signal });
       if (seq !== state.refreshSeq || controller.signal.aborted) return;
       state.snapshot = snapshot;
+      const validIds = new Set((snapshot.invoices || []).map(inv => inv.id));
+      for (const id of Array.from(state.selectedInvoiceIds)) {
+        if (!validIds.has(id)) state.selectedInvoiceIds.delete(id);
+      }
+      if (state.lastSelectedInvoiceId && !validIds.has(state.lastSelectedInvoiceId)) {
+        state.lastSelectedInvoiceId = null;
+      }
       state.banner = showSuccessBanner ? `Synchronisiert: ${snapshot.invoices.length} Rechnungen.` : '';
     } catch (err) {
       if (seq !== state.refreshSeq || controller.signal.aborted || err?.name === 'AbortError') {
